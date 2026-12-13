@@ -64,7 +64,29 @@
     return { targets: sanitizeBookmarks(list), reason: null };
   }
 
-  window.gongikPortfolio = {onSelect: renderDistricts, bookmarkButton, sanitizeBookmarks, sharedTargets, buildShareUrl, copyShareUrl, restoreFromUrl, exportCsv, formatCsv, csvCell};
+  function safeHttpUrl(rawUrl, allowedHosts = null) {
+    if (typeof rawUrl !== "string") return null;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+      if (parsed.username || parsed.password) return null;
+      if (Array.isArray(allowedHosts) && !allowedHosts.includes(parsed.hostname)) return null;
+      return parsed.href;
+    } catch {
+      return null;
+    }
+  }
+
+  function kakaoMapSearchUrl(address, name) {
+    const cleanAddr = String(address ?? "").split("*")[0].trim();
+    const query = (cleanAddr || String(name ?? "").trim()).slice(0, 256);
+    if (!query) return null;
+    return safeHttpUrl("https://map.kakao.com/link/search/" + encodeURIComponent(query), ["map.kakao.com"]);
+  }
+
+  window.gongikPortfolio = {onSelect: renderDistricts, bookmarkButton, sanitizeBookmarks, sharedTargets, buildShareUrl, copyShareUrl, restoreFromUrl, exportCsv, formatCsv, csvCell, safeHttpUrl, kakaoMapSearchUrl};
   if (typeof document === "undefined") return;
 
   const id = key => document.getElementById(key);
@@ -247,12 +269,17 @@
     if (origin.value.trim() && window.gongikZoneMap?.openRouteDetail) return button("경로·지도", () =>
       window.gongikZoneMap.openRouteDetail({address: origin.value.trim(), sigungu: item.sigunguCode, code: item.institutionCode,
         name: item.name, instAddress: item.address, workplaceNote: item.workplaceNote}));
-    const address = item.address.split("*")[0].trim();
+    const href = kakaoMapSearchUrl(item.address, item.name);
+    if (!href) {
+      const disabled = button("경로·지도", () => {});
+      disabled.disabled = true;
+      return disabled;
+    }
     const link = el("a", "경로·지도", "secondary-action");
-    link.href = "https://map.kakao.com/link/search/" + encodeURIComponent(address || item.name);
+    link.href = href;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    link.setAttribute("aria-label", item.name + " 카카오맵에서 보기 (새 창)");
+    link.setAttribute("aria-label", (item.name || "기관") + " 카카오맵에서 보기 (새 창)");
     return link;
   }
 

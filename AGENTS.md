@@ -9,10 +9,9 @@
 - **프로젝트 요약**: 사회복무요원 복무기관의 **2027년 공석(TO)**, **실측 통근 시간(자동차·대중교통)**, **2021~2026 역대 소집일·스택별 경쟁률**, **다중 시·군·구 N분 통근권**, **근거 기반 1·2지망 포트폴리오**를 비교하는 단일 바이너리 로컬 루프백 웹 앱(`공익맵 v2`, `Cargo.toml` 버전 `0.2.0`).
 - **기본 접속 주소**: `http://127.0.0.1:8770` (`PORT` 환경변수로 변경 가능).
 - **선택 보안 환경변수**:
-  - `NO_FALLBACK_PROXY=1`: Kakao 키 미설정 시 제3자 폴백 프록시(`k-skill-proxy.nomadamas.org`) 호출을 차단하고 고정 한글 `502` / `key_missing` 사유를 반환합니다.
   - `REQUIRE_SAME_ORIGIN=1`: `/api/*` 요청에서 `Sec-Fetch-Site: same-origin` 또는 일치하는 `Origin`/`Referer` 헤더가 없으면 `403`으로 거부합니다.
-- **Kakao 키 설정**: 환경변수 `KAKAO_REST_KEY`를 우선 확인하고, 없으면 `~/.config/gongikmap/secrets.env`(권한 `0600` 권장)에서 읽습니다. **키 파일의 실제 내용을 읽거나 로그·문서·응답에 절대 노출하지 마세요.**
-- **의존성 원칙**: `Cargo.toml` 외부 크레이트는 `serde`, `serde_json`, `tiny_http = "0.12"`, `ureq = "3"`(`default-features = false`, `features = ["rustls", "gzip"]`) 4개로 고정합니다. 외부 Rust 크레이트나 npm 런타임 의존성을 추가하지 마세요.
+- **Kakao 키 설정**: 환경변수 `KAKAO_REST_KEY`를 우선 확인하고, 없으면 `~/.config/gongikmap/secrets.env`(일반 파일, `64 KiB` 이하, 소유자 일치 및 `0600` 필수; 심볼릭 링크·권한 과다 파일은 경고 후 거부)에서 읽습니다. 키가 없으면 제3자 폴백 프록시를 호출하지 않고 fail-closed(`503` / `kakao_key_missing` / `transit_key_missing`)로 동작합니다. **키 파일의 실제 내용을 읽거나 로그·문서·응답에 절대 노출하지 마세요.**
+- **의존성 원칙**: `Cargo.toml` 외부 크레이트는 `serde`, `serde_json`, `tokio`, `hyper`, `hyper-util`, `http-body-util`, `ureq`(`default-features = false`, `features = ["rustls", "gzip"]`), Unix 전용 `libc`로 고정합니다. 취약한 `tiny_http 0.12`나 npm 런타임 의존성을 추가하지 마세요.
 
 ---
 
@@ -52,22 +51,21 @@
 2. **요청 검증 및 자원 보호**:
    - `validate_host` ([src/main.rs](src/main.rs)): 단일 `Host` 헤더가 `127.0.0.1:{port}` 또는 `localhost:{port}`(포트 `80`일 때만 포트 생략 허용)가 아니면 `403`.
    - `validate_api_origin` / `validate_api_origin_policy` ([src/main.rs](src/main.rs)): `/api/*`에서 `Sec-Fetch-Site`는 `same-origin`·`none`만 허용, `Origin`·`Referer`는 `http://{validated_host}`(포트 `:80`일 때는 포트 생략 출처 포함)와 일치해야 하며 불일치 시 `403`. `REQUIRE_SAME_ORIGIN=1` 설정 시에는 `Sec-Fetch-Site: same-origin` 또는 일치하는 `Origin`/`Referer` 중 하나가 없으면 `403`을 반환합니다.
-   - 요청 경로+쿼리 `> 4096`바이트는 `414`, `POST` 단일 `Content-Type`(`application/json`·`application/x-www-form-urlencoded`) 미충족·`Content-Length`(`request.body_length()`) 또는 POST 본문 `> 32 KiB`(`32768`바이트)·`address`/`instAddress` UTF-8 `> 256`바이트는 `400`, 허용 외 메서드는 `405`.
-   - 워커 스레드 8개(`catch_unwind`) 중 `/api/*` 동시 처리는 최대 4개로 제한하고, 한도 초과 시 JSON `503`을 반환합니다.
-   - `tiny_http 0.12`의 `EqualReader::drop`이 `Content-Length > 1024` 요청 종료 시 미독 본문 버퍼 할당·드레인을 수행하므로 리버스 프록시 앞단에서는 요청 본문 상한(`32 KiB`, 예: `LimitRequestBody 32768`)과 읽기 타임아웃(`RequestReadTimeout` 등)을 함께 유지하는 것을 권장합니다.
+   - 요청 경로+쿼리 `> 4096`바이트는 `414`, URL 쿼리 내 민감 키(`address`/`instAddress`/`filters`/`myStack`)는 모든 메서드에서 `400`, POST 전용 경로(`/api/search`, `/api/commute-zone`, `/api/route-detail`)의 `GET`은 `405`, `POST` 단일 `Content-Type: application/json`(선택적 `charset=utf-8`) 미충족은 `415`(중복 헤더는 `400`), `Content-Length` 또는 본문 `> 32 KiB`(`32768`바이트)는 `413`, `address`/`instAddress` UTF-8 `> 256`바이트 또는 제어 문자는 `400`, 허용 외 메서드는 `405`.
+   - `hyper 1` + `tokio` 트랜스포트([src/transport.rs](src/transport.rs))는 `Transfer-Encoding`·중복 `Content-Length`를 `400`으로 거부하고, 헤더·본문 읽기 타임아웃 `10s`(`408`), 동시 연결 최대 `64`개, `/api/*` 동시 처리 최대 `4`개(`503`), `spawn_blocking` 패닉 격리(`500` JSON + 보안 헤더)를 강제합니다.
 3. **응답 헤더 · CSP · XSS 방어**:
-   - HTML `Content-Security-Policy` ([src/main.rs](src/main.rs)): `default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` + `X-Frame-Options: DENY`. **인라인 `<script>`, 인라인 `style=""`, `onclick=""` 속성 금지.**
-   - 모든 응답에 `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin` 적용.
+   - HTML `Content-Security-Policy` ([src/main.rs](src/main.rs)): `default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. CSS·JS·파비콘·API JSON 응답에는 `default-src 'none'; frame-ancestors 'none'`을 적용합니다. **인라인 `<script>`, 인라인 `style=""`, `onclick=""` 속성 금지.**
+   - 모든 응답에 `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`을 적용합니다.
    - 정적 HTML·JS·CSS 응답에는 `Cache-Control: no-cache`, 모든 JSON 응답에는 `Cache-Control: no-store` 적용.
-   - API 유래 문자열을 `innerHTML`에 넣지 마세요(`createElement`/`createElementNS` + `textContent`만 사용, `tel:` 링크 허용 문자 필터링).
+   - API 유래 문자열을 `innerHTML`에 넣지 마세요(`createElement`/`createElementNS` + `textContent`만 사용, `tel:` 링크 허용 문자·길이 필터링 및 외부 `href`의 `http:`/`https:` 검증 유지).
 4. **민감정보 격리 및 외부 통신 제한**:
    - 브라우저 → 백엔드 조회 시 `address`, `filters`, `myStack`은 `POST` 본문으로 전송하고, 서버 로그에 요청 URL·본문·패닉 상세를 남기지 마세요.
-   - `route_detail` ([src/route_detail.rs](src/route_detail.rs))은 서버가 기관 코드로 조회한 공개 기관 주소만 공유 지오코딩 캐시(`cached_geocode`)에 넣고, 클라이언트가 제출한 `instAddress`는 요청 단위로 격리 처리합니다.
+   - `route_detail` ([src/route_detail.rs](src/route_detail.rs))은 서버가 기관 코드로 조회한 공개 기관 주소만 공유 지오코딩 캐시(`cached_geocode`)에 넣고, 클라이언트가 제출한 `instAddress`는 `geocode_unpersisted`로 요청 단위로 격리 처리합니다.
    - `localStorage` 키 `gongikmap.bookmarks.v1`에는 `{institutionCode, sigunguCode, name, type}` 4개 공개 필드만 최대 20건 저장하세요.
    - 공유 링크 허용 키 16종(`tab, region, sigungu, sigungus, year, round, month, budae, field, mode, maxMin, compare, limit, only2027, startDate, seonBokMu`) 외의 `address`, `filters`, `myStack`, 붙여넣기 원문을 절대 URL에 포함하지 마세요.
    - CSV 내보내기(`csvCell`, `formatCsv`)는 `\uFEFF` BOM, RFC 4180 따옴표/줄바꿈 이스케이프, 수식 인젝션 중화(`'` 접두)를 반드시 유지하세요.
-   - `ureq::Agent` ([src/service.rs](src/service.rs)): `https_only(true)`, `proxy(None)`, `max_redirects(0)`, 타임아웃 `10s`, 본문 상한 `10 MiB`, 5xx·네트워크 일시 오류만 `150ms` 후 1회 재시도(4xx 재시도 금지), `502` 응답은 `public_upstream_error`의 고정 한글 문구만 노출하세요.
-   - `KakaoKey::load_with_warnings` ([src/service.rs](src/service.rs)): 공백 없는 출력 가능 ASCII(`1..=256`바이트) 검증 및 `secrets.env` 일반 파일 여부·`64 KiB` 상한·Unix `0o077` 권한 경고를 유지하세요.
+   - `ureq::Agent` ([src/service.rs](src/service.rs)): `https_only(true)`, `proxy(None)`, `max_redirects(0)`, 연결 타임아웃 `5s`·전체 타임아웃 `10s`, 본문 상한 `10 MiB`, 5xx·네트워크 일시 오류만 `150ms` 후 1회 재시도(4xx 재시도 금지), `502` 응답은 `public_upstream_error`의 고정 한글 문구만 노출하세요.
+   - `KakaoKey::load_with_warnings` ([src/service.rs](src/service.rs)): 공백 없는 출력 가능 ASCII(`1..=256`바이트) 검증 및 `secrets.env` `symlink_metadata`·`O_NOFOLLOW | O_NONBLOCK`·일반 파일 여부·`64 KiB` 상한·Unix 소유자 일치 및 `0o077` 거부를 유지하세요.
 
 ---
 
@@ -75,8 +73,9 @@
 
 | 파일 | 핵심 책임 및 주요 구성 요소 |
 |---|---|
-| [src/main.rs](src/main.rs) | `127.0.0.1` 루프백 서버, 8 워커 스레드 + `catch_unwind`, API 동시 처리 4개(`503`), `validate_host`/`validate_api_origin_policy`(`REQUIRE_SAME_ORIGIN` 옵션), `NO_FALLBACK_PROXY`, GET+POST(엄격한 `Content-Type`·`body_length()` 상한) 파서, `include_bytes!` 정적 자산 서빙, 10개 API 라우팅, 서버 보안 테스트 |
-| [src/service.rs](src/service.rs) | `Backend`, `KakaoKey`(`load_with_warnings`, ASCII 문자·`secrets.env` `0600` 권한 검증), `NO_FALLBACK_PROXY` 제어, `parallel_map`(최대 6배치), 인메모리 캐시(`sigungus_memo` / `geocode_memo` / `route_memo` / `year_plans_memo`), `warm_car_routes`/`warm_transit_routes`, `/api/search`, `/api/institution-catalog`, `/api/service-fields`, `car_result_failed` |
+| [src/main.rs](src/main.rs) | `127.0.0.1` 루프백 서버, `validate_host`/`validate_api_origin_policy`(`REQUIRE_SAME_ORIGIN` 옵션), POST 전용 경로 `GET` 405 및 쿼리 PII `400` 거부, 엄격한 `application/json` POST·필드/배열 상한 파서, `include_bytes!` 정적 자산 서빙 및 전 응답 보안 헤더, 10개 API 라우팅, 서버 보안 테스트 |
+| [src/transport.rs](src/transport.rs) | `hyper 1` + `tokio` HTTP/1.1 트랜스포트, `Transfer-Encoding`/중복 `Content-Length` 거부, 선언 `Content-Length`·본문 32 KiB `413`, 읽기 타임아웃 10초 `408`, 연결 64개·API 동시 4개 `503` 세마포어 및 `spawn_blocking` 패닉 격리 |
+| [src/service.rs](src/service.rs) | `Backend`, `KakaoKey`(`load_with_warnings`, ASCII 문자·`secrets.env` `symlink_metadata`/`O_NOFOLLOW`/소유자/`0600` 거부), fail-closed Kakao 호출, `parallel_map`(최대 6배치), 인메모리 캐시(`sigungus_memo` / `geocode_memo` 만료 미스 우선 정리 / `route_memo` / `year_plans_memo`), `geocode_unpersisted`, `warm_car_routes`/`warm_transit_routes`, `/api/search`, `/api/institution-catalog`, `/api/service-fields`, `car_result_failed` |
 | [src/competition.rs](src/competition.rs) | `/api/competition`, `/api/institution-history`, `StackCounts { higher, same }`, `seonBokMuYn`/`budae`/`jeonGongApplicants` 처리, `attach_distances` `code=0` 격리 및 본청 동기화 |
 | [src/commute_zone.rs](src/commute_zone.rs) | `/api/commute-zone`, 다중 자치구(1~6개) 대표 시·군·구 재귀속 및 슬롯 중복 제거, 구별 균등 경로 예산(`ROUTE_BUDGET=36`, `HQ_ROUTE_BUDGET=10`, `SECONDARY_BUDGET=24`), `monthSummary2027` 및 `availableServiceFields` 반환 |
 | [src/route_detail.rs](src/route_detail.rs) | `/api/route-detail`, 제출 주소와 공개 기관 주소 캐시 분리(`cached_geocode` 읽기 전용 재사용), 폴백 제어·비활성화 안내, `car_result_failed` 공용 사용, 대중교통/자동차 상세 구간 및 도형(`path_points`) |
@@ -142,7 +141,7 @@ cargo build --release --locked
 PORT=8770 ./target/release/gongikmap
 ```
 
-- 강화된 보안 모드로 실행할 때는 필요에 따라 `NO_FALLBACK_PROXY=1` 및 `REQUIRE_SAME_ORIGIN=1`을 함께 설정할 수 있습니다.
+- 강화된 보안 모드로 실행할 때는 필요에 따라 `REQUIRE_SAME_ORIGIN=1`을 함께 설정할 수 있습니다.
 - 공익맵 프로세스는 항상 `127.0.0.1` 루프백에만 바인딩되므로, 원격 HTTPS 접속을 위해 앞단에 리버스 프록시를 두는 경우 TLS 종단과 함께 허용된 `Host`/`Origin`/`Sec-Fetch-Site` 검증, 요청 본문 크기 상한(`32 KiB`, 예: `LimitRequestBody 32768`), 읽기 타임아웃(`RequestReadTimeout` 등)을 설정하는 것을 권장합니다.
 
 ### 주의할 함정 (Pitfalls)
@@ -152,5 +151,5 @@ PORT=8770 ./target/release/gongikmap
 4. **공유 URL `maxMin` ↔ API 파라미터명 차이**: 공유 URL과 탭 상태는 `maxMin`을 사용하지만, 백엔드 API는 Tab 3(`/api/commute-zone`)에서 `maxMinutes`, Tab 4(`/api/portfolio`)에서 `maxTransitMin`을 받습니다.
 5. **Kakao 키 유무에 따른 외부 경로 분기**:
    - 키가 있으면 지오코딩(`dapi.kakao.com`), 대중교통(`dapi.kakao.com/v2/routing/publictraffic`), 자동차 요약·상세(`apis-navi.kakaomobility.com/v1/directions` — Kakao 앱에서 Directions 사용 설정 필요)를 호출합니다.
-   - 키가 없으면 기본값에서는 지오코딩·자동차만 `k-skill-proxy.nomadamas.org`로 폴백되고 대중교통은 `transit_key_missing`을 반환하며, `NO_FALLBACK_PROXY=1` 설정 시 지오코딩은 고정 `502` 오류·자동차는 `key_missing`을 반환하고 외부 프록시를 호출하지 않습니다.
+   - 키가 없으면 외부 프록시로 전송하지 않고 fail-closed로 동작합니다(지오코딩은 `503` / `KAKAO_KEY_MISSING_ERROR`, 자동차는 `kakao_key_missing`, 대중교통은 `transit_key_missing`).
 6. **`cargo clippy` 플래그 위치**: `--quiet` 같은 Cargo 옵션은 `--` 뒤가 아니라 앞(`cargo clippy --quiet --all-targets -- -D warnings`)에 두어야 `rustc` 오류를 피할 수 있습니다.

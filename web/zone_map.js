@@ -20,7 +20,9 @@
   }
   const distance = (m) => m == null ? "미확인" : m < 1000 ? m + " m" : (m / 1000).toFixed(1) + " km";
   const modeText = { WALKING: "도보", SUBWAY: "지하철", BUS: "버스", BUS_AND_SUBWAY: "버스·지하철", CAR: "자동차" };
-  const reasons = { auth_error: "경로 제공처 인증 오류", rate_limited: "경로 호출 한도 도달", no_route: "경로 없음", upstream_error: "경로 제공처 응답 오류", transit_key_missing: "대중교통 키 미설정", key_missing: "카카오 키 미설정", budget_skipped: "예산 초과로 경로 미조회", beyond_reach: "최대 탐색 거리 밖" };
+  const reasons = { auth_error: "경로 제공처 인증 오류", rate_limited: "경로 호출 한도 도달", no_route: "경로 없음", upstream_error: "경로 제공처 응답 오류", transit_key_missing: "대중교통 키 미설정", kakao_key_missing: "카카오 API 키 미설정", key_missing: "카카오 키 미설정", budget_skipped: "예산 초과로 경로 미조회", beyond_reach: "최대 탐색 거리 밖" };
+  const validCoord = (p) => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]);
+  const safeLegMode = (m) => Object.prototype.hasOwnProperty.call(modeText, m) ? m : "OTHER";
   const {requestJson} = window.gongikApi;
 
   function makeMap(host, pins, legs = [], highlight = () => {}) {
@@ -68,7 +70,13 @@
       e.preventDefault();
       view();
     });
-    const points = pins.map((p) => p.at).concat(legs.flatMap((l) => l.points));
+    const safePins = pins.filter((p) => validCoord(p.at));
+    const safeLegs = legs.map((l) => ({ ...l, mode: safeLegMode(l.mode), points: (Array.isArray(l.points) ? l.points : []).filter(validCoord) }));
+    const points = safePins.map((p) => p.at).concat(safeLegs.flatMap((l) => l.points));
+    if (!points.length) {
+      host.replaceChildren(controls, map);
+      return;
+    }
     const cos = Math.cos(points[0][1] * Math.PI / 180);
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (const [x, y] of points) {
@@ -77,14 +85,14 @@
     }
     const ratio = Math.min((width - 84) / Math.max(0.001, (maxX - minX) * cos), (height - 66) / Math.max(0.001, maxY - minY));
     const project = ([x, y]) => [width / 2 + (x - (minX + maxX) / 2) * cos * ratio, height / 2 - (y - (minY + maxY) / 2) * ratio];
-    legs.forEach((leg, i) => {
+    safeLegs.forEach((leg, i) => {
       if (leg.points.length < 2) return;
       const line = svg("polyline", { points: leg.points.map((p) => project(p).join(",")).join(" "), class: "zone-leg", "data-mode": leg.mode, "data-leg": i, tabindex: 0, role: "img", "aria-label": leg.label });
       for (const ev of ["pointerenter", "focus"]) line.addEventListener(ev, () => highlight(i));
       for (const ev of ["pointerleave", "blur"]) line.addEventListener(ev, () => highlight(null));
       map.append(line);
     });
-    for (const pin of pins) {
+    for (const pin of safePins) {
       const [x, y] = project(pin.at);
       const g = svg("g", { transform: "translate(" + x + " " + y + ")", class: "zone-pin", "data-kind": pin.kind, "aria-label": pin.label, role: pin.open ? "button" : "img" });
       const title = svg("title");
@@ -373,7 +381,7 @@
     const scope = data.selectedSigungus.map((d) => d.name).join(", ");
     status.replaceChildren(el("strong", scope + " · " + (mode === "car" ? "자동차" : "대중교통")), el("div", summary.join(" · ")));
     results.replaceChildren();
-    if (data.transitKeyMissing && mode === "transit") results.append(el("p", "대중교통 키가 없어 자동차 경로를 확인했습니다. 자동차 시간은 대중교통 순위에 포함하지 않습니다.", "banner banner-info"));
+    if (data.transitKeyMissing && mode === "transit") results.append(el("p", "Kakao REST API 키가 설정되어 있지 않아 경로를 조회할 수 없습니다.", "banner banner-info"));
     const pins = [{ at: data.origin, kind: "origin", label: "내 출발지" }];
     const groups = [
       ["확정 근무지 " + data.maxMinutes + "분 이내 추천 랭킹", data.withinCutoffItems],

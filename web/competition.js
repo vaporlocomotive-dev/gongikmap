@@ -2,6 +2,9 @@
   "use strict";
 
   async function requestJson(path, {signal, body} = {}) {
+    if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//") || path.includes("\\") || /[\u0000-\u001f\u007f]/.test(path)) {
+      throw new Error("허용되지 않은 API 경로입니다.");
+    }
     const options = {signal, cache: "no-store", redirect: "manual"};
     if (body !== undefined) {
       options.method = "POST";
