@@ -76,6 +76,11 @@ impl<'a> Query<'a> {
         let int = |k: &str, lo, hi| {
             get(k)
                 .map(|s| {
+                    if s.len() > 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(SearchError::BadRequest(format!(
+                            "{k} 값은 {lo}~{hi} 사이의 정수여야 합니다."
+                        )));
+                    }
                     s.parse::<u32>()
                         .ok()
                         .filter(|n| (lo..=hi).contains(n))
@@ -618,9 +623,11 @@ mod tests {
             "maxMinutes=14",
             "maxMinutes=121",
             "maxMinutes=30.5",
+            "maxMinutes=%2B45",
             "mode=walking",
             "month=0",
             "month=13",
+            "month=%2B3",
             "budae=x",
             "address=%20",
             "filters=other",

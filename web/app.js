@@ -69,8 +69,8 @@
       populateSigungusForRegion(regionSelect.value, state.sigungu);
     }
     if (["10","20","30"].includes(String(state.limit))) limitSelect.value = String(state.limit);
-    if ("only2027" in state) only2027Input.checked = ![false, "false", "0", 0].includes(state.only2027);
-    if ("startDate" in state) dateInput.value = state.startDate || "";
+    if (Object.hasOwn(state, "only2027")) only2027Input.checked = ![false, "false", "0", 0].includes(state.only2027);
+    if (Object.hasOwn(state, "startDate")) dateInput.value = state.startDate || "";
     calendar.apply(state);
     syncFilterUI();
   }
@@ -293,7 +293,8 @@
     } else {
       var na = document.createElement("span");
       na.className = "muted";
-      na.textContent = window.gongikZoneMap.reasons[item.carReason] || "조회 불가";
+      var carReasons = window.gongikZoneMap?.reasons;
+      na.textContent = (carReasons && typeof item.carReason === "string" && Object.hasOwn(carReasons, item.carReason) ? carReasons[item.carReason] : null) || "조회 불가";
       if (item.carReason) {
         na.title = item.carReason;
       }
@@ -338,7 +339,8 @@
     } else {
       var na = document.createElement("span");
       na.className = "muted";
-      na.textContent = window.gongikZoneMap.reasons[reason] || "조회 불가";
+      var transitReasons = window.gongikZoneMap?.reasons;
+      na.textContent = (transitReasons && typeof reason === "string" && Object.hasOwn(transitReasons, reason) ? transitReasons[reason] : null) || "조회 불가";
       if (reason) {
         na.title = reason;
       }

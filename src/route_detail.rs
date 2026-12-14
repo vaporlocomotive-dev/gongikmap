@@ -242,7 +242,16 @@ fn parse_request(p: &HashMap<String, String>) -> Result<Request<'_>, SearchError
     let code = p
         .get("code")
         .map(|v| {
-            v.trim()
+            let trimmed = v.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 20
+                || !trimmed.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(SearchError::BadRequest(
+                    "유효한 기관 코드가 필요합니다.".into(),
+                ));
+            }
+            trimmed
                 .parse::<u64>()
                 .ok()
                 .filter(|v| *v > 0)
@@ -252,7 +261,16 @@ fn parse_request(p: &HashMap<String, String>) -> Result<Request<'_>, SearchError
     let sigungu = p
         .get("sigungu")
         .map(|v| {
-            v.trim()
+            let trimmed = v.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 10
+                || !trimmed.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(SearchError::BadRequest(
+                    "유효한 시·군·구 코드가 필요합니다.".into(),
+                ));
+            }
+            trimmed
                 .parse::<u32>()
                 .ok()
                 .filter(|v| *v > 0)
@@ -450,6 +468,8 @@ mod tests {
             "address=x&sigungu=1",
             "address=x&instAddress=%20",
             "address=x&sigungu=0&code=3",
+            "address=x&sigungu=%2B1&code=3",
+            "address=x&sigungu=1&code=%2B3",
             "address=x&sigungu=1&code=abc",
             "instAddress=A",
         ] {

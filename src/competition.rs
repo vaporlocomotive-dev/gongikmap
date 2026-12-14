@@ -472,7 +472,9 @@ fn history_report(raw: Vec<RawSlot>, mut year_plans: Vec<YearPlan>) -> History {
 pub(crate) fn history(backend: &Backend, params: &Params) -> Result<History, SearchError> {
     let code = params
         .get("code")
-        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u64>().ok())
         .filter(|&c| c > 0)
         .ok_or_else(|| SearchError::BadRequest("유효한 기관 코드가 필요합니다.".into()))?;
     let records = fetch_rows(backend, &format!("plans/{code}"))?;
@@ -798,7 +800,14 @@ mod tests {
             (2021, 2, Some(0), 2)
         );
         let backend = Backend::new(crate::service::KakaoKey::from_option(None));
-        for query in ["", "code=0", "code=-2", "code=1.5", "code=abc"] {
+        for query in [
+            "",
+            "code=0",
+            "code=-2",
+            "code=%2B123",
+            "code=1.5",
+            "code=abc",
+        ] {
             assert!(matches!(
                 history(&backend, &parse_query(query)),
                 Err(SearchError::BadRequest(_))

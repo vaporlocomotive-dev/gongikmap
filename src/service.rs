@@ -417,6 +417,9 @@ impl SearchOpts {
         Ok(Self {
             month: string("month")
                 .map(|s| {
+                    if s.len() > 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(SearchError::BadRequest("month는 1~12여야 합니다.".into()));
+                    }
                     s.parse::<u32>()
                         .ok()
                         .filter(|v| (1..=12).contains(v))
@@ -3778,6 +3781,15 @@ mod tests {
                 SearchOpts::parse(&HashMap::from([("startDate".into(), bad_date.into())])),
                 Err(SearchError::BadRequest(_))
             ));
+        }
+        for bad_month in ["0", "13", "+3", "003", "abc"] {
+            assert!(
+                matches!(
+                    SearchOpts::parse(&HashMap::from([("month".into(), bad_month.into())])),
+                    Err(SearchError::BadRequest(_))
+                ),
+                "expected bad month: {bad_month:?}"
+            );
         }
         assert!(matches!(
             SearchOpts::parse(&HashMap::from([(

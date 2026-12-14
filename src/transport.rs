@@ -20,8 +20,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 fn error(status: StatusCode) -> Response<Full<Bytes>> {
     let msg = match status {
         StatusCode::BAD_REQUEST => "잘못된 요청입니다.",
+        StatusCode::FORBIDDEN => "Forbidden",
         StatusCode::REQUEST_TIMEOUT => "요청 시간이 초과되었습니다.",
         StatusCode::PAYLOAD_TOO_LARGE => "요청 본문이 너무 큽니다.",
+        StatusCode::URI_TOO_LONG => "URI too long",
         StatusCode::SERVICE_UNAVAILABLE => {
             "현재 처리 중인 요청이 많습니다. 잠시 후 다시 시도해 주세요."
         }
@@ -54,7 +56,9 @@ async fn dispatch(
         let Ok(declared) = first_len
             .to_str()
             .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<usize>().ok())
             .ok_or(())
         else {
             return Ok(error(StatusCode::BAD_REQUEST));
@@ -62,6 +66,30 @@ async fn dispatch(
         if declared > MAX_BODY {
             return Ok(error(StatusCode::PAYLOAD_TOO_LARGE));
         }
+    }
+    // Enforce DNS-rebinding Host, URI-authority, URI-length, and /api/* origin guards
+    // before reading request bodies or consuming API concurrency slots.
+    if crate::has_disallowed_uri_authority(request.uri()) {
+        return Ok(error(StatusCode::FORBIDDEN));
+    }
+    let headers = crate::request_headers(request.headers());
+    let Some(validated_host) = crate::validate_host(&headers, port) else {
+        return Ok(error(StatusCode::FORBIDDEN));
+    };
+    let raw_url = request
+        .uri()
+        .path_and_query()
+        .map_or("/", |value| value.as_str());
+    if crate::is_request_target_too_long(raw_url) {
+        return Ok(error(StatusCode::URI_TOO_LONG));
+    }
+    let path = raw_url
+        .split_once('?')
+        .map_or(raw_url, |(path_only, _)| path_only);
+    if crate::is_api_path(path)
+        && !crate::validate_api_origin_policy(&headers, &validated_host, require_same_origin)
+    {
+        return Ok(error(StatusCode::FORBIDDEN));
     }
     let (parts, mut body) = request.into_parts();
     let body_result = timeout(READ_TIMEOUT, async {
@@ -85,7 +113,7 @@ async fn dispatch(
         Ok(Err(status)) => return Ok(error(status)),
         Err(_) => return Ok(error(StatusCode::REQUEST_TIMEOUT)),
     };
-    let permit = if parts.uri.path().starts_with("/api/") {
+    let permit = if crate::is_api_path(parts.uri.path()) {
         match api_jobs.try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => return Ok(error(StatusCode::SERVICE_UNAVAILABLE)),
@@ -291,6 +319,78 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(response.starts_with(b"HTTP/1.1 408"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn transport_rejects_dns_rebinding_host_and_cross_origin_before_body_or_api_slot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backend = Arc::new(Backend::new(crate::service::KakaoKey::from_option(None)));
+        let api_jobs = Arc::new(Semaphore::new(MAX_API_JOBS));
+        // Exhaust all API slots to prove Host/Origin/Sec-Fetch-Site guards reject immediately with 403.
+        let _held = api_jobs
+            .clone()
+            .acquire_many_owned(MAX_API_JOBS as u32)
+            .await
+            .unwrap();
+        let server = tokio::spawn(serve_with_limit(listener, backend, api_jobs, false));
+
+        let send_raw = |raw: String| async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            stream.write_all(raw.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            String::from_utf8_lossy(&response).into_owned()
+        };
+
+        // Even with an incomplete POST body and saturated api_jobs, forged Host / cross-origin fails fast with 403 + no-store.
+        for raw in [
+            format!("GET / HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n"),
+            format!(
+                "POST /api/search HTTP/1.1\r\nHost: rebind.attacker:{port}\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{{"
+            ),
+            format!(
+                "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{{"
+            ),
+            format!(
+                "POST /api/search HTTP/1.1\r\nHost: localhost:{port}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{{"
+            ),
+            format!(
+                "GET /api/sigungus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: none\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET http://evil.example/api/sigungus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        ] {
+            let text = send_raw(raw.clone()).await;
+            assert!(
+                text.starts_with("HTTP/1.1 403"),
+                "expected 403 for {raw:?}, got: {text:?}"
+            );
+            assert!(
+                text.contains("cache-control: no-store"),
+                "missing no-store for {raw:?}: {text:?}"
+            );
+            assert!(text.contains("x-frame-options: DENY"));
+            assert!(text.contains("x-content-type-options: nosniff"));
+        }
+
+        // Duplicate Host headers must be rejected (400 by HTTP/1 parser or 403 by Host guard).
+        let dup_host = send_raw(format!(
+            "GET /api/sigungus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        assert!(
+            dup_host.starts_with("HTTP/1.1 400") || dup_host.starts_with("HTTP/1.1 403"),
+            "unexpected duplicate Host response: {dup_host:?}"
+        );
+
         server.abort();
     }
 }

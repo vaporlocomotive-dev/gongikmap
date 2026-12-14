@@ -3,25 +3,84 @@
 
   const publicKeys = ["tab", "region", "sigungu", "sigungus", "year", "round", "month", "budae", "field", "mode", "maxMin", "compare", "limit", "only2027", "startDate", "seonBokMu"];
   const storageKey = "gongikmap.bookmarks.v1";
+  const FORBIDDEN_PROTO_KEYS = ["__proto__", "constructor", "prototype"];
+  const MAX_BOOKMARK_STORAGE_BYTES = 64 * 1024;
+  const MAX_BOOKMARK_SCAN = 200;
+  const MAX_BOOKMARK_NAME_CHARS = 256;
+  const MAX_BOOKMARK_TYPE_CHARS = 128;
   const positive = n => Number.isSafeInteger(n) && n > 0;
+  const isSafeLabel = (v, maxLen) => typeof v === "string" && v.length <= maxLen && !/[\u0000-\u001f\u007f]/.test(v);
+  const hasForbiddenOwnKey = obj => FORBIDDEN_PROTO_KEYS.some(key => Object.hasOwn(obj, key));
+  const isQuotaError = err => Boolean(err && (err.name === "QuotaExceededError" || err.name === "NS_ERROR_DOM_QUOTA_REACHED" || err.code === 22 || err.code === 1014));
 
   function sanitizeBookmarks(list) {
     const byCode = new Map();
     if (!Array.isArray(list)) return [];
+    let scanned = 0;
     for (const item of list) {
-      if (!item || !positive(item.institutionCode) || !positive(item.sigunguCode) || item.sigunguCode > 4294967295) continue;
-      if (typeof item.name !== "string" || typeof item.type !== "string") continue;
+      if (scanned++ >= MAX_BOOKMARK_SCAN) break;
+      if (!item || typeof item !== "object" || Array.isArray(item) || hasForbiddenOwnKey(item)) continue;
+      if (!Object.hasOwn(item, "institutionCode") || !Object.hasOwn(item, "sigunguCode") || !Object.hasOwn(item, "name") || !Object.hasOwn(item, "type")) continue;
       const {institutionCode, sigunguCode, name, type} = item;
+      if (!positive(institutionCode) || !positive(sigunguCode) || sigunguCode > 4294967295) continue;
+      if (!isSafeLabel(name, MAX_BOOKMARK_NAME_CHARS) || !isSafeLabel(type, MAX_BOOKMARK_TYPE_CHARS)) continue;
       byCode.set(institutionCode, {institutionCode, sigunguCode, name, type});
       if (byCode.size === 20) break;
     }
     return [...byCode.values()];
   }
 
+  function readBookmarksFrom(storage) {
+    if (!storage || typeof storage.getItem !== "function") return [];
+    let raw;
+    try {
+      raw = storage.getItem(storageKey);
+    } catch {
+      return [];
+    }
+    if (typeof raw !== "string" || !raw) return [];
+    if (raw.length > MAX_BOOKMARK_STORAGE_BYTES) {
+      try { storage.removeItem?.(storageKey); } catch {}
+      return [];
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      try { storage.removeItem?.(storageKey); } catch {}
+      return [];
+    }
+    if (!Array.isArray(parsed)) {
+      try { storage.removeItem?.(storageKey); } catch {}
+      return [];
+    }
+    const safe = sanitizeBookmarks(parsed);
+    const normalized = JSON.stringify(safe);
+    if (raw !== normalized) {
+      try { storage.setItem?.(storageKey, normalized); } catch {}
+    }
+    return safe;
+  }
+
+  function saveBookmarksTo(storage, items) {
+    const safe = sanitizeBookmarks(items);
+    if (!storage || typeof storage.setItem !== "function") {
+      return {bookmarks: safe, ok: false, quotaExceeded: false};
+    }
+    try {
+      storage.setItem(storageKey, JSON.stringify(safe));
+      return {bookmarks: safe, ok: true, quotaExceeded: false};
+    } catch (err) {
+      return {bookmarks: safe, ok: false, quotaExceeded: isQuotaError(err)};
+    }
+  }
+
   function buildShareUrl(publicState = {}) {
     const url = new URL(window.location.origin);
     url.pathname = window.location.pathname;
+    if (!publicState || typeof publicState !== "object") return url.href;
     for (const key of publicKeys) {
+      if (!Object.hasOwn(publicState, key)) continue;
       const v = publicState[key];
       if (v != null && v !== "") url.searchParams.set(key, String(v));
     }
@@ -30,7 +89,7 @@
 
   function csvCell(value) {
     let str = String(value ?? "");
-    if (typeof value === "string" && (/^[\u0000-\u0020]*[=+\-@]/.test(str) || /^[\t\r]/.test(str))) str = "'" + str;
+    if (typeof value === "string" && (/^[\u0000-\u0020\u00a0\ufeff]*[=+\-@]/.test(str) || /^[\t\r]/.test(str))) str = "'" + str;
     str = str.replace(/\r\n|\r|\n/g, "\n");
     return /[",\n]/.test(str) ? '"' + str.replace(/"/g, '""') + '"' : str;
   }
@@ -86,7 +145,7 @@
     return safeHttpUrl("https://map.kakao.com/link/search/" + encodeURIComponent(query), ["map.kakao.com"]);
   }
 
-  window.gongikPortfolio = {onSelect: renderDistricts, bookmarkButton, sanitizeBookmarks, sharedTargets, buildShareUrl, copyShareUrl, restoreFromUrl, exportCsv, formatCsv, csvCell, safeHttpUrl, kakaoMapSearchUrl};
+  window.gongikPortfolio = {onSelect: renderDistricts, bookmarkButton, sanitizeBookmarks, readBookmarksFrom, saveBookmarksTo, sharedTargets, buildShareUrl, copyShareUrl, restoreFromUrl, exportCsv, formatCsv, csvCell, safeHttpUrl, kakaoMapSearchUrl};
   if (typeof document === "undefined") return;
 
   const id = key => document.getElementById(key);
@@ -118,19 +177,17 @@
   }
 
   function readBookmarks() {
-    try {
-      const raw = localStorage.getItem(storageKey);
-      if (!raw) return [];
-      const safe = sanitizeBookmarks(JSON.parse(raw));
-      if (raw !== JSON.stringify(safe)) localStorage.setItem(storageKey, JSON.stringify(safe));
-      return safe;
-    } catch { return []; }
+    return readBookmarksFrom(typeof localStorage === "undefined" ? null : localStorage);
   }
 
   function saveBookmarks(items) {
-    bookmarks = sanitizeBookmarks(items);
-    try { localStorage.setItem(storageKey, JSON.stringify(bookmarks)); }
-    catch { id("bookmark-status").textContent = "브라우저 저장소를 사용할 수 없어 이번 방문 동안만 보관합니다."; }
+    const result = saveBookmarksTo(typeof localStorage === "undefined" ? null : localStorage, items);
+    bookmarks = result.bookmarks;
+    if (!result.ok) {
+      id("bookmark-status").textContent = result.quotaExceeded
+        ? "브라우저 저장소 용량이 가득 차 이번 방문 동안만 보관합니다."
+        : "브라우저 저장소를 사용할 수 없어 이번 방문 동안만 보관합니다.";
+    }
     syncBookmarks();
   }
 
@@ -283,9 +340,13 @@
     return link;
   }
 
+  const lookupReason = reason => {
+    const map = window.gongikZoneMap?.reasons;
+    return map && typeof reason === "string" && Object.hasOwn(map, reason) ? map[reason] : "미확인";
+  };
   const minutes = (r, reason) => r != null
     ? r.minutes.toFixed(0) + "분"
-    : (window.gongikZoneMap?.reasons?.[reason] || "미확인");
+    : lookupReason(reason);
   const rate = r => r == null ? "산출 불가" : r.toFixed(2) + ":1";
   const slots = arr => arr.map(s => s.startDate + " · " + s.vacancy + "명" + (s.budae ? " · " + s.budae : "")).join("\n") || "공석 없음";
   const latest = r => r ? r.year + " 접수 · " + r.startDate + " 소집\n1지망 " + rate(r.firstChoiceRate) + " / 2지망 " + rate(r.secondChoiceRate) : "관측 이력 없음";

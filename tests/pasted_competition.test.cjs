@@ -250,3 +250,39 @@ test("handles adversarial 512KB malformed HTML and extreme spans in linear time"
   assert.equal(parsed.items[0].insName, "강남구청<span");
   assert.equal(parsed.items[1].insName, "서초구청");
 });
+
+test("blocks paste-mode ReDoS payloads, enforces UTF-8 512KB cap, and bounds plain-text rows and columns", () => {
+  // ReDoS regression: normalizeDateCell & normalizeHeaderText must stay linear
+  const dateRedos = "복무기관명\t소집일자\t공석\t1지망\n강남구청\t" + "a" + " ".repeat(200000) + "b\t1\t1";
+  const headerRedos = "복무기관명\t" + "(단위".repeat(50000) + "\t소집일자\t공석\t1지망\n강남구청\t비고\t2027-01-01\t1\t1";
+  const tabFlood = "기관명\t소집일자\t공석\t1지망\n강남구청\t2027-01-01\t1\t1" + "\t".repeat(300000);
+  const commaFlood = "기관명,소집일자,공석,1지망\n강남구청,2027-01-01,1,1" + ",".repeat(300000);
+
+  let start = Date.now();
+  assert.throws(() => parsePastedCompetition(dateRedos), /인식할 수 있는 접수현황 행이 없습니다/);
+  assert.ok(Date.now() - start < 250, "normalizeDateCell ReDoS exceeded 250ms");
+
+  start = Date.now();
+  const hRes = parsePastedCompetition(headerRedos);
+  assert.equal(hRes.items.length, 1);
+  assert.ok(Date.now() - start < 250, "normalizeHeaderText ReDoS exceeded 250ms");
+
+  start = Date.now();
+  const tRes = parsePastedCompetition(tabFlood);
+  assert.equal(tRes.items.length, 1);
+  assert.ok(Date.now() - start < 250, "TSV column flood exceeded 250ms");
+
+  start = Date.now();
+  const cRes = parsePastedCompetition(commaFlood);
+  assert.equal(cRes.items.length, 1);
+  assert.ok(Date.now() - start < 250, "CSV column flood exceeded 250ms");
+
+  // Multi-byte UTF-8 > 512 KiB rejected even when UTF-16 length < 512 * 1024
+  assert.throws(() => parsePastedCompetition("가".repeat(180000)), /512KB/);
+
+  // Plain-text TSV and CSV enforce the 5000-row cap
+  const tooManyTsvRows = "강남구청\t2027-01-01\t1\t1\n".repeat(5001);
+  assert.throws(() => parsePastedCompetition(tooManyTsvRows), /최대 5000행/);
+  const tooManyCsvRows = "강남구청,2027-01-01,1,1\n".repeat(5001);
+  assert.throws(() => parsePastedCompetition(tooManyCsvRows), /최대 5000행/);
+});

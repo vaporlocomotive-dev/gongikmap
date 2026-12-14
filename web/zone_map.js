@@ -19,10 +19,12 @@
     return n;
   }
   const distance = (m) => m == null ? "미확인" : m < 1000 ? m + " m" : (m / 1000).toFixed(1) + " km";
-  const modeText = { WALKING: "도보", SUBWAY: "지하철", BUS: "버스", BUS_AND_SUBWAY: "버스·지하철", CAR: "자동차" };
-  const reasons = { auth_error: "경로 제공처 인증 오류", rate_limited: "경로 호출 한도 도달", no_route: "경로 없음", upstream_error: "경로 제공처 응답 오류", transit_key_missing: "대중교통 키 미설정", kakao_key_missing: "카카오 API 키 미설정", key_missing: "카카오 키 미설정", budget_skipped: "예산 초과로 경로 미조회", beyond_reach: "최대 탐색 거리 밖" };
+  const modeText = Object.assign(Object.create(null), { WALKING: "도보", SUBWAY: "지하철", BUS: "버스", BUS_AND_SUBWAY: "버스·지하철", CAR: "자동차" });
+  const reasons = Object.assign(Object.create(null), { auth_error: "경로 제공처 인증 오류", rate_limited: "경로 호출 한도 도달", no_route: "경로 없음", upstream_error: "경로 제공처 응답 오류", transit_key_missing: "대중교통 키 미설정", kakao_key_missing: "카카오 API 키 미설정", key_missing: "카카오 키 미설정", budget_skipped: "예산 초과로 경로 미조회", beyond_reach: "최대 탐색 거리 밖" });
+  const lookupReason = (key, fallback) => typeof key === "string" && Object.hasOwn(reasons, key) ? reasons[key] : fallback;
+  const lookupModeText = (key, fallback) => typeof key === "string" && Object.hasOwn(modeText, key) ? modeText[key] : fallback;
   const validCoord = (p) => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]);
-  const safeLegMode = (m) => Object.prototype.hasOwnProperty.call(modeText, m) ? m : "OTHER";
+  const safeLegMode = (m) => typeof m === "string" && Object.hasOwn(modeText, m) ? m : "OTHER";
   const {requestJson} = window.gongikApi;
 
   function makeMap(host, pins, legs = [], highlight = () => {}) {
@@ -160,7 +162,7 @@
         const info = [route.minutes + "분", mode === "car" ? route.km + " km" : "환승 " + route.transfers + "회", "직선 " + distance(data.straightDistanceM)];
         if (mode === "transit") info.push(route.fare.toLocaleString() + "원");
         panel.append(el("p", info.join(" · ")));
-      } else panel.append(el("p", reasons[data[mode + "Reason"]] || "경로 미확인"));
+      } else panel.append(el("p", lookupReason(data[mode + "Reason"], "경로 미확인")));
       const missing = legs.flatMap((l, index) => l.points.length < 2 ? [index + 1] : []);
       if (!legs.length || missing.length) {
         const banner = "상세 경로 도형이 제공되지 않아 출발지·기관 핀만 표시합니다.";
@@ -234,7 +236,7 @@
   // Use the existing region picker and national directory so cross-province neighbors can be added safely.
   const districts = new Map();
   const district = id("sigungu-select"), region = id("region-select");
-  const neighbors = {
+  const neighbors = Object.assign(Object.create(null), {
     11680: [11650,11710,11200,11590,"경기도 성남시 분당구","경기도 성남시 수정구"],
     11650: [11680,11590,11620,11170,"경기도 과천시","경기도 성남시 수정구","경기도 안양시 동안구"],
     11710: [11680,11740,11215,"경기도 성남시 수정구","경기도 하남시","경기도 성남시 분당구"],
@@ -265,7 +267,7 @@
     28237: [28245,28200,28260,"경기도 부천시"],
     28245: [28237,28260,11500,"경기도 부천시","경기도 김포시"],
     30200: [30170,30230,30140], 29170: [29200,29155,29110], 31140: [31110,31200,31710],
-  };
+  });
   function resetZoneMeta() {
     const monthSel = id("zone-month");
     if (monthSel) {
@@ -326,7 +328,8 @@
       }
     };
     pushTarget(seedCode);
-    for (const target of neighbors[seedCode] || []) pushTarget(target);
+    const adjacent = Object.hasOwn(neighbors, String(seedCode)) ? neighbors[String(seedCode)] : [];
+    for (const target of adjacent) pushTarget(target);
     for (const opt of Array.from(district.options)) pushTarget(opt.value);
     return out;
   }
@@ -347,9 +350,9 @@
   let lastZone;
   function routeText(i, mode) {
     const r = i[mode];
-    if (!r) return reasons[i.reason || i[mode + "Reason"]] || "상세에서 조회";
+    if (!r) return lookupReason(i.reason || i[mode + "Reason"], "상세에서 조회");
     return mode === "car" ? "자동차 " + r.minutes + "분 · " + r.km + " km" :
-      (modeText[r.mode] || "대중교통") + " " + r.minutes + "분 · 환승 " + r.transfers + "회 · " + r.fare.toLocaleString() + "원";
+      lookupModeText(r.mode, "대중교통") + " " + r.minutes + "분 · 환승 " + r.transfers + "회 · " + r.fare.toLocaleString() + "원";
   }
   function itemActions(i, address) {
     const actions = el("div", null, "zone-actions");

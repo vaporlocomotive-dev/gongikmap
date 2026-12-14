@@ -112,12 +112,12 @@ async fn main() {
 }
 
 #[derive(Clone)]
-struct Header {
+pub(crate) struct Header {
     field: HeaderName,
     value: HeaderValue,
 }
 
-fn request_headers(headers: &HeaderMap) -> Vec<Header> {
+pub(crate) fn request_headers(headers: &HeaderMap) -> Vec<Header> {
     headers
         .iter()
         .map(|(field, value)| Header {
@@ -127,7 +127,15 @@ fn request_headers(headers: &HeaderMap) -> Vec<Header> {
         .collect()
 }
 
-fn validate_host(headers: &[Header], port: u16) -> Option<String> {
+pub(crate) fn is_api_path(path: &str) -> bool {
+    path == "/api" || path.starts_with("/api/")
+}
+
+pub(crate) fn has_disallowed_uri_authority(uri: &hyper::Uri) -> bool {
+    uri.scheme().is_some() || uri.authority().is_some()
+}
+
+pub(crate) fn validate_host(headers: &[Header], port: u16) -> Option<String> {
     let mut hosts = headers
         .iter()
         .filter(|h| h.field.as_str().eq_ignore_ascii_case("Host"))
@@ -161,18 +169,18 @@ fn validate_api_origin(headers: &[Header], validated_host: &str) -> bool {
     validate_api_origin_policy(headers, validated_host, false)
 }
 
-fn validate_api_origin_policy(
+pub(crate) fn validate_api_origin_policy(
     headers: &[Header],
     validated_host: &str,
     require_same_origin: bool,
 ) -> bool {
-    let mut has_same_site = false;
-    for value in headers
+    let mut fetch_sites = headers
         .iter()
         .filter(|h| h.field.as_str().eq_ignore_ascii_case("Sec-Fetch-Site"))
-        .map(|h| h.value.to_str().unwrap_or(""))
-    {
-        if !matches!(value, "same-origin" | "none") {
+        .map(|h| h.value.to_str().unwrap_or(""));
+    let mut has_same_site = false;
+    if let Some(value) = fetch_sites.next() {
+        if fetch_sites.next().is_some() || !matches!(value, "same-origin" | "none") {
             return false;
         }
         if value == "same-origin" {
@@ -218,7 +226,7 @@ fn validate_api_origin_policy(
     !require_same_origin || has_same_site || origin.is_some() || referer.is_some()
 }
 
-fn is_request_target_too_long(url: &str) -> bool {
+pub(crate) fn is_request_target_too_long(url: &str) -> bool {
     url.len() > MAX_REQUEST_TARGET_BYTES
 }
 
@@ -249,6 +257,9 @@ pub(crate) fn handle_request_with_policy(
     port: u16,
     require_same_origin: bool,
 ) -> Response<Vec<u8>> {
+    if has_disallowed_uri_authority(request.uri()) {
+        return build_json_response(403, &json!({ "error": "Forbidden" }));
+    }
     let headers = request_headers(request.headers());
     let Some(validated_host) = validate_host(&headers, port) else {
         return build_json_response(403, &json!({ "error": "Forbidden" }));
@@ -267,7 +278,7 @@ pub(crate) fn handle_request_with_policy(
         None => (raw_url, ""),
     };
 
-    if path.starts_with("/api/")
+    if is_api_path(path)
         && !validate_api_origin_policy(&headers, &validated_host, require_same_origin)
     {
         return build_json_response(403, &json!({ "error": "Forbidden" }));
@@ -833,6 +844,20 @@ mod tests {
             ],
             "127.0.0.1:8770"
         ));
+        assert!(!validate_api_origin(
+            &[
+                hdr("Sec-Fetch-Site", "same-origin"),
+                hdr("Sec-Fetch-Site", "same-origin"),
+            ],
+            "127.0.0.1:8770"
+        ));
+        assert!(!validate_api_origin(
+            &[
+                hdr("Sec-Fetch-Site", "same-origin"),
+                hdr("Sec-Fetch-Site", "none"),
+            ],
+            "127.0.0.1:8770"
+        ));
 
         for bad_origin in [
             "http://localhost:8770",
@@ -1099,6 +1124,31 @@ mod tests {
         assert_eq!(
             handle_request(request("/", "evil.example", None, b""), &backend, 8770).status(),
             StatusCode::FORBIDDEN
+        );
+        let abs_uri = handle_request(
+            request(
+                "http://evil.example/api/sigungus",
+                "127.0.0.1:8770",
+                None,
+                b"",
+            ),
+            &backend,
+            8770,
+        );
+        assert_eq!(abs_uri.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            header_value(abs_uri.headers(), "Cache-Control"),
+            Some("no-store")
+        );
+        let bare_api_cross = handle_request(
+            request("/api", "127.0.0.1:8770", Some("http://evil.example"), b""),
+            &backend,
+            8770,
+        );
+        assert_eq!(bare_api_cross.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            header_value(bare_api_cross.headers(), "Cache-Control"),
+            Some("no-store")
         );
         let long = format!("/{}", "a".repeat(MAX_REQUEST_TARGET_BYTES));
         assert_eq!(
