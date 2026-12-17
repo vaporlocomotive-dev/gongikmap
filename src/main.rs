@@ -24,6 +24,8 @@ const MAX_JSON_KEYS: usize = 32;
 const MAX_JSON_ARRAY_ITEMS: usize = 80;
 const MAX_PARAM_VALUE_BYTES: usize = 2048;
 const MAX_SERVICE_FIELD_CODES_RAW_BYTES: usize = 1800;
+const SENSITIVE_QUERY_KEYS: [&str; 4] = ["address", "instAddress", "filters", "myStack"];
+pub(crate) const SENSITIVE_QUERY_ERROR: &str = "민감한 입력은 POST 본문으로 전송해야 합니다.";
 const HTML_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const NON_HTML_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
 
@@ -129,6 +131,29 @@ pub(crate) fn request_headers(headers: &HeaderMap) -> Vec<Header> {
 
 pub(crate) fn is_api_path(path: &str) -> bool {
     path == "/api" || path.starts_with("/api/")
+}
+
+pub(crate) fn is_method_allowed(method: &Method, path: &str) -> bool {
+    let post_only = matches!(
+        path,
+        "/api/search" | "/api/commute-zone" | "/api/route-detail"
+    );
+    let post_allowed = post_only
+        || matches!(
+            path,
+            "/api/competition" | "/api/institution-catalog" | "/api/portfolio" | "/api/compare"
+        );
+    (*method == Method::GET && !post_only) || (*method == Method::POST && post_allowed)
+}
+
+pub(crate) fn has_sensitive_query_key(query_str: &str) -> bool {
+    if query_str.is_empty() {
+        return false;
+    }
+    let params = parse_query(query_str);
+    SENSITIVE_QUERY_KEYS
+        .iter()
+        .any(|key| params.contains_key(*key))
 }
 
 pub(crate) fn has_disallowed_uri_authority(uri: &hyper::Uri) -> bool {
@@ -283,19 +308,11 @@ pub(crate) fn handle_request_with_policy(
     {
         return build_json_response(403, &json!({ "error": "Forbidden" }));
     }
-    let post_only = matches!(
-        path,
-        "/api/search" | "/api/commute-zone" | "/api/route-detail"
-    );
-    let post_allowed = post_only
-        || matches!(
-            path,
-            "/api/competition" | "/api/institution-catalog" | "/api/portfolio" | "/api/compare"
-        );
-    if !((*request.method() == Method::GET && !post_only)
-        || (*request.method() == Method::POST && post_allowed))
-    {
+    if !is_method_allowed(request.method(), path) {
         return build_json_response(405, &json!({"error":"Method not allowed"}));
+    }
+    if *request.method() == Method::GET && !request.body().is_empty() {
+        return build_json_response(400, &json!({ "error": "잘못된 요청입니다." }));
     }
     let params = match parse_request_params(&request, query_str) {
         Ok(p) => p,
@@ -484,11 +501,11 @@ pub(crate) fn parse_request_params(
     query_str: &str,
 ) -> Result<HashMap<String, String>, (u16, String)> {
     let mut params = parse_query(query_str);
-    if ["address", "instAddress", "filters", "myStack"]
+    if SENSITIVE_QUERY_KEYS
         .iter()
         .any(|key| params.contains_key(*key))
     {
-        return Err((400, "민감한 입력은 POST 본문으로 전송해야 합니다.".into()));
+        return Err((400, SENSITIVE_QUERY_ERROR.into()));
     }
     if request.method() == Method::POST {
         validate_json_content_type(&request_headers(request.headers()))
@@ -1256,6 +1273,17 @@ mod tests {
                 8770
             )
             .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // GET requests carrying a body are rejected with 400.
+        let get_with_body = Request::builder()
+            .method(Method::GET)
+            .uri("/api/sigungus")
+            .header("host", "localhost:8770")
+            .body(b"unexpected".to_vec())
+            .unwrap();
+        assert_eq!(
+            handle_request(get_with_body, &backend, 8770).status(),
             StatusCode::BAD_REQUEST
         );
 

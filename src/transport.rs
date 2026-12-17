@@ -1,14 +1,27 @@
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    future::Future,
+    io::IoSlice,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Bytes, Incoming},
     header::{CONTENT_LENGTH, TRANSFER_ENCODING},
     service::service_fn,
-    Request, Response, StatusCode,
+    Method, Request, Response, StatusCode,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpListener,
+    sync::Semaphore,
+    time::{timeout, Sleep},
+};
 
 use crate::service::Backend;
 
@@ -16,11 +29,106 @@ const MAX_CONNECTIONS: usize = 64;
 const MAX_API_JOBS: usize = 4;
 const MAX_BODY: usize = crate::MAX_POST_BODY_BYTES;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct WriteTimeoutStream<S> {
+    inner: S,
+    write_timeout: Duration,
+    write_sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> WriteTimeoutStream<S> {
+    fn new(inner: S, write_timeout: Duration) -> Self {
+        Self {
+            inner,
+            write_timeout,
+            write_sleep: None,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WriteTimeoutStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> WriteTimeoutStream<S> {
+    fn poll_write_with_timeout<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        op: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        match op(Pin::new(&mut self.inner), cx) {
+            Poll::Ready(result) => {
+                self.write_sleep = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => {
+                let sleep = self
+                    .write_sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.write_timeout)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    self.write_sleep = None;
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "response write timed out",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.poll_write_with_timeout(cx, |inner, cx| inner.poll_write(cx, buf))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.poll_write_with_timeout(cx, |inner, cx| inner.poll_flush(cx))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.poll_write_with_timeout(cx, |inner, cx| inner.poll_shutdown(cx))
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        self.poll_write_with_timeout(cx, |inner, cx| inner.poll_write_vectored(cx, bufs))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+fn error_with_message(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+    let mut resp =
+        crate::build_json_response(status.as_u16(), &serde_json::json!({ "error": msg }));
+    crate::add_header(&mut resp, "Connection", "close");
+    let (parts, body) = resp.into_parts();
+    Response::from_parts(parts, Full::new(Bytes::from(body)))
+}
 
 fn error(status: StatusCode) -> Response<Full<Bytes>> {
     let msg = match status {
         StatusCode::BAD_REQUEST => "잘못된 요청입니다.",
         StatusCode::FORBIDDEN => "Forbidden",
+        StatusCode::METHOD_NOT_ALLOWED => "Method not allowed",
         StatusCode::REQUEST_TIMEOUT => "요청 시간이 초과되었습니다.",
         StatusCode::PAYLOAD_TOO_LARGE => "요청 본문이 너무 큽니다.",
         StatusCode::URI_TOO_LONG => "URI too long",
@@ -29,11 +137,7 @@ fn error(status: StatusCode) -> Response<Full<Bytes>> {
         }
         _ => "서버 내부 오류가 발생했습니다.",
     };
-    let mut resp =
-        crate::build_json_response(status.as_u16(), &serde_json::json!({ "error": msg }));
-    crate::add_header(&mut resp, "Connection", "close");
-    let (parts, body) = resp.into_parts();
-    Response::from_parts(parts, Full::new(Bytes::from(body)))
+    error_with_message(status, msg)
 }
 
 async fn dispatch(
@@ -42,12 +146,14 @@ async fn dispatch(
     port: u16,
     api_jobs: Arc<Semaphore>,
     require_same_origin: bool,
+    read_timeout: Duration,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     // Hyper rejects invalid framing. This service accepts only a single Content-Length
     // and deliberately does not accept streaming transfer encodings.
     if request.headers().contains_key(TRANSFER_ENCODING) {
         return Ok(error(StatusCode::BAD_REQUEST));
     }
+    let mut declared_content_length = 0usize;
     let mut content_lengths = request.headers().get_all(CONTENT_LENGTH).iter();
     if let Some(first_len) = content_lengths.next() {
         if content_lengths.next().is_some() {
@@ -66,9 +172,10 @@ async fn dispatch(
         if declared > MAX_BODY {
             return Ok(error(StatusCode::PAYLOAD_TOO_LARGE));
         }
+        declared_content_length = declared;
     }
-    // Enforce DNS-rebinding Host, URI-authority, URI-length, and /api/* origin guards
-    // before reading request bodies or consuming API concurrency slots.
+    // Enforce DNS-rebinding Host, URI-authority, URI-length, /api/* origin, method,
+    // GET-body, and sensitive-query guards before reading bodies or consuming API slots.
     if crate::has_disallowed_uri_authority(request.uri()) {
         return Ok(error(StatusCode::FORBIDDEN));
     }
@@ -83,35 +190,51 @@ async fn dispatch(
     if crate::is_request_target_too_long(raw_url) {
         return Ok(error(StatusCode::URI_TOO_LONG));
     }
-    let path = raw_url
+    let (path, query_str) = raw_url
         .split_once('?')
-        .map_or(raw_url, |(path_only, _)| path_only);
+        .map_or((raw_url, ""), |(path_only, query)| (path_only, query));
     if crate::is_api_path(path)
         && !crate::validate_api_origin_policy(&headers, &validated_host, require_same_origin)
     {
         return Ok(error(StatusCode::FORBIDDEN));
     }
+    if !crate::is_method_allowed(request.method(), path) {
+        return Ok(error(StatusCode::METHOD_NOT_ALLOWED));
+    }
+    if *request.method() == Method::GET && declared_content_length > 0 {
+        return Ok(error(StatusCode::BAD_REQUEST));
+    }
+    if crate::has_sensitive_query_key(query_str) {
+        return Ok(error_with_message(
+            StatusCode::BAD_REQUEST,
+            crate::SENSITIVE_QUERY_ERROR,
+        ));
+    }
     let (parts, mut body) = request.into_parts();
-    let body_result = timeout(READ_TIMEOUT, async {
-        let mut bytes = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
-            if let Ok(data) = frame.into_data() {
-                if data.len() > MAX_BODY.saturating_sub(bytes.len()) {
-                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    let bytes = if parts.method == Method::GET {
+        Vec::new()
+    } else {
+        let body_result = timeout(read_timeout, async {
+            let mut bytes = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+                if let Ok(data) = frame.into_data() {
+                    if data.len() > MAX_BODY.saturating_sub(bytes.len()) {
+                        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                    }
+                    bytes.extend_from_slice(&data);
+                } else {
+                    return Err(StatusCode::BAD_REQUEST);
                 }
-                bytes.extend_from_slice(&data);
-            } else {
-                return Err(StatusCode::BAD_REQUEST);
             }
+            Ok(bytes)
+        })
+        .await;
+        match body_result {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(status)) => return Ok(error(status)),
+            Err(_) => return Ok(error(StatusCode::REQUEST_TIMEOUT)),
         }
-        Ok(bytes)
-    })
-    .await;
-    let bytes = match body_result {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(status)) => return Ok(error(status)),
-        Err(_) => return Ok(error(StatusCode::REQUEST_TIMEOUT)),
     };
     let permit = if crate::is_api_path(parts.uri.path()) {
         match api_jobs.try_acquire_owned() {
@@ -140,28 +263,83 @@ async fn dispatch(
     }
 }
 
+async fn serve_io<S>(
+    stream: S,
+    backend: Arc<Backend>,
+    port: u16,
+    api_jobs: Arc<Semaphore>,
+    require_same_origin: bool,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let service = service_fn(move |request| {
+        dispatch(
+            request,
+            backend.clone(),
+            port,
+            api_jobs.clone(),
+            require_same_origin,
+            read_timeout,
+        )
+    });
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(read_timeout)
+        .max_buf_size(16 * 1024)
+        .keep_alive(false);
+    let io = TokioIo::new(WriteTimeoutStream::new(stream, write_timeout));
+    let _ = builder.serve_connection(io, service).await;
+}
+
 pub(crate) async fn serve(
     listener: TcpListener,
     backend: Arc<Backend>,
     require_same_origin: bool,
 ) -> std::io::Result<()> {
-    serve_with_limit(
+    serve_with_limits(
         listener,
         backend,
+        Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         Arc::new(Semaphore::new(MAX_API_JOBS)),
         require_same_origin,
+        READ_TIMEOUT,
+        WRITE_TIMEOUT,
     )
     .await
 }
 
+#[cfg(test)]
 async fn serve_with_limit(
     listener: TcpListener,
     backend: Arc<Backend>,
     api_jobs: Arc<Semaphore>,
     require_same_origin: bool,
 ) -> std::io::Result<()> {
+    serve_with_limits(
+        listener,
+        backend,
+        Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        api_jobs,
+        require_same_origin,
+        READ_TIMEOUT,
+        WRITE_TIMEOUT,
+    )
+    .await
+}
+
+async fn serve_with_limits(
+    listener: TcpListener,
+    backend: Arc<Backend>,
+    connections: Arc<Semaphore>,
+    api_jobs: Arc<Semaphore>,
+    require_same_origin: bool,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) -> std::io::Result<()> {
     let port = listener.local_addr()?.port();
-    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(connection) => connection,
@@ -179,24 +357,16 @@ async fn serve_with_limit(
         let api_jobs = api_jobs.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let service = service_fn(move |request| {
-                dispatch(
-                    request,
-                    backend.clone(),
-                    port,
-                    api_jobs.clone(),
-                    require_same_origin,
-                )
-            });
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder
-                .timer(TokioTimer::new())
-                .header_read_timeout(READ_TIMEOUT)
-                .max_buf_size(16 * 1024)
-                .keep_alive(false);
-            let _ = builder
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
+            serve_io(
+                stream,
+                backend,
+                port,
+                api_jobs,
+                require_same_origin,
+                read_timeout,
+                write_timeout,
+            )
+            .await;
         });
     }
 }
@@ -391,6 +561,126 @@ mod tests {
             "unexpected duplicate Host response: {dup_host:?}"
         );
 
+        // Disallowed methods, GET with body, and PII query keys fail fast before body read or API slot acquisition.
+        for (raw, expected_prefix) in [
+            (
+                format!(
+                    "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{{"
+                ),
+                "HTTP/1.1 405",
+            ),
+            (
+                format!(
+                    "DELETE /api/sigungus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 50\r\n\r\n{{"
+                ),
+                "HTTP/1.1 405",
+            ),
+            (
+                format!(
+                    "GET /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 50\r\n\r\n{{"
+                ),
+                "HTTP/1.1 405",
+            ),
+            (
+                format!(
+                    "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 50\r\n\r\n{{"
+                ),
+                "HTTP/1.1 400",
+            ),
+            (
+                format!(
+                    "GET /api/competition?sigungu=11680&address=secret HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                ),
+                "HTTP/1.1 400",
+            ),
+            (
+                format!(
+                    "POST /api/search?address=secret HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{{"
+                ),
+                "HTTP/1.1 400",
+            ),
+        ] {
+            let text = send_raw(raw.clone()).await;
+            assert!(
+                text.starts_with(expected_prefix),
+                "expected {expected_prefix} for {raw:?}, got: {text:?}"
+            );
+            assert!(text.contains("cache-control: no-store"));
+            assert!(text.contains("x-frame-options: DENY"));
+            assert!(text.contains("x-content-type-options: nosniff"));
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn transport_times_out_stalled_response_writes_and_idle_connections() {
+        let backend = Arc::new(Backend::new(crate::service::KakaoKey::from_option(None)));
+        let api_jobs = Arc::new(Semaphore::new(MAX_API_JOBS));
+
+        // 1) Stalled response write (slow-read client) must time out promptly and exit.
+        let (mut client, server_io) = tokio::io::duplex(64);
+        let server_task = tokio::spawn(serve_io(
+            server_io,
+            backend.clone(),
+            8770,
+            api_jobs.clone(),
+            false,
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+        ));
+        client
+            .write_all(b"GET /competition.js HTTP/1.1\r\nHost: 127.0.0.1:8770\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        // Deliberately never read from `client` so the 64-byte duplex buffer stalls response writes.
+        timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("stalled response write should time out")
+            .unwrap();
+        drop(client);
+
+        // 2) A 0-byte idle TCP connection must time out and release its connection permit.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(Semaphore::new(1));
+        let server = tokio::spawn(serve_with_limits(
+            listener,
+            backend,
+            connections.clone(),
+            api_jobs,
+            false,
+            Duration::from_millis(150),
+            Duration::from_millis(150),
+        ));
+
+        let _idle = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        // Wait for the 0-byte idle connection to time out and release the single permit.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(
+            connections.available_permits(),
+            1,
+            "idle connection should release its permit after read timeout"
+        );
+
+        let mut ok_req = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        ok_req
+            .write_all(
+                format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        timeout(Duration::from_secs(2), ok_req.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
         server.abort();
     }
 }

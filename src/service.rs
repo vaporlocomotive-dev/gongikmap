@@ -63,12 +63,24 @@ fn sanitize_kakao_key(raw: &str) -> Result<Option<String>, &'static str> {
     Ok(Some(trimmed.to_string()))
 }
 
-fn default_secret_paths() -> Vec<PathBuf> {
+fn default_secret_paths_from(home: Option<&str>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        paths.push(PathBuf::from(home).join(".config/gongikmap/secrets.env"));
+    if let Some(home) = home.filter(|h| !h.is_empty() && !h.bytes().any(|b| b < 0x20 || b == 0x7f))
+    {
+        let home_path = std::path::Path::new(home);
+        if home_path.is_absolute()
+            && !home_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            paths.push(home_path.join(".config/gongikmap/secrets.env"));
+        }
     }
     paths
+}
+
+fn default_secret_paths() -> Vec<PathBuf> {
+    default_secret_paths_from(std::env::var("HOME").ok().as_deref())
 }
 
 impl KakaoKey {
@@ -3928,5 +3940,29 @@ mod tests {
             KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&file));
         assert_eq!(key_over.as_str(), None);
         assert!(warn_over.iter().any(|w| w.contains("64 KiB")));
+    }
+
+    #[test]
+    fn default_secret_paths_rejects_empty_relative_and_traversal_home() {
+        for bad_home in [
+            None,
+            Some(""),
+            Some("."),
+            Some("relative/home"),
+            Some("/tmp/../etc"),
+            Some("/Users/example\n"),
+            Some("/Users/example\0"),
+        ] {
+            assert!(
+                default_secret_paths_from(bad_home).is_empty(),
+                "expected empty secret paths for HOME={bad_home:?}"
+            );
+        }
+        assert_eq!(
+            default_secret_paths_from(Some("/Users/example")),
+            vec![PathBuf::from(
+                "/Users/example/.config/gongikmap/secrets.env"
+            )]
+        );
     }
 }
