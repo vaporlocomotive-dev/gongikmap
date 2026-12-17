@@ -1050,6 +1050,22 @@ pub(crate) fn parallel_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R +
     })
 }
 
+fn is_allowed_kakao_auth_url(url: &str) -> bool {
+    let Ok(uri) = url.parse::<hyper::Uri>() else {
+        return false;
+    };
+    uri.scheme_str() == Some("https")
+        && uri.authority().is_some_and(|authority| {
+            matches!(
+                (authority.as_str(), uri.path()),
+                (
+                    "dapi.kakao.com",
+                    "/v2/local/search/address.json" | "/v2/routing/publictraffic"
+                ) | ("apis-navi.kakaomobility.com", "/v1/directions")
+            )
+        })
+}
+
 impl Backend {
     pub fn new(kakao_key: KakaoKey) -> Self {
         let config = ureq::Agent::config_builder()
@@ -1071,7 +1087,13 @@ impl Backend {
 
     fn request_upstream(&self, url: &str, kakao_auth: bool) -> Result<String, ureq::Error> {
         let key = if kakao_auth {
-            self.kakao_key.as_str()
+            if !is_allowed_kakao_auth_url(url) {
+                return Err(ureq::Error::BadUri("disallowed kakao auth url".into()));
+            }
+            let Some(key) = self.kakao_key.as_str() else {
+                return Err(ureq::Error::BadUri("kakao auth key missing".into()));
+            };
+            Some(key)
         } else {
             None
         };
@@ -3963,6 +3985,68 @@ mod tests {
             vec![PathBuf::from(
                 "/Users/example/.config/gongikmap/secrets.env"
             )]
+        );
+    }
+
+    #[test]
+    fn kakao_auth_is_restricted_to_official_https_hosts_and_fails_closed() {
+        for allowed in [
+            "https://dapi.kakao.com/v2/local/search/address.json?query=test",
+            "https://dapi.kakao.com/v2/routing/publictraffic?start_x=127&start_y=37",
+            "https://apis-navi.kakaomobility.com/v1/directions?origin=127,37&destination=127.1,37.1",
+        ] {
+            assert!(
+                is_allowed_kakao_auth_url(allowed),
+                "expected allowed kakao auth url: {allowed}"
+            );
+        }
+        for disallowed in [
+            "http://dapi.kakao.com/v2/local/search/address.json?query=test",
+            "https://dapi.kakao.com:8443/v2/local/search/address.json",
+            "https://dapi.kakao.com:443/v2/local/search/address.json",
+            "https://dapi.kakao.com@evil.example/v2/local/search/address.json",
+            "https://user:pass@dapi.kakao.com/v2/local/search/address.json",
+            "https://dapi.kakao.com.evil.example/v2/local/search/address.json",
+            "https://apiv2.gongikmoa.com/gov/offices",
+            "https://127.0.0.1/v2/local/search/address.json",
+            "https://dapi.kakao.com",
+            "https://dapi.kakao.com/",
+            "https://dapi.kakao.com/v1/user/me",
+            "https://apis-navi.kakaomobility.com/v2/local/search/address.json",
+            "not a url",
+        ] {
+            assert!(
+                !is_allowed_kakao_auth_url(disallowed),
+                "expected rejection for kakao auth url: {disallowed}"
+            );
+        }
+
+        let with_key = Backend::new(KakaoKey::from_option(Some("super_secret_kakao_key".into())));
+        for bad_url in [
+            "https://apiv2.gongikmoa.com/gov/offices",
+            "https://dapi.kakao.com@evil.example/steal",
+            "http://dapi.kakao.com/v2/local/search/address.json?query=secret",
+        ] {
+            let err = with_key.get_text_with_retry(bad_url, true).unwrap_err();
+            assert_eq!(err, "upstream request failed");
+            assert!(!err.contains("super_secret_kakao_key"));
+            assert!(!err.contains("evil.example"));
+            assert_eq!(
+                with_key.get_route_text(bad_url, true).unwrap_err(),
+                TRANSIT_REASON_UPSTREAM_ERROR
+            );
+        }
+
+        // Even for an official Kakao URL, kakao_auth=true without a configured key fails closed locally.
+        let without_key = Backend::new(KakaoKey::from_option(None));
+        assert_eq!(
+            without_key
+                .get_text_with_retry(
+                    "https://dapi.kakao.com/v2/local/search/address.json?query=test",
+                    true
+                )
+                .unwrap_err(),
+            "upstream request failed"
         );
     }
 }

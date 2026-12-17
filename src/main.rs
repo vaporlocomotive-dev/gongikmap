@@ -520,7 +520,7 @@ pub(crate) fn parse_request_params(
     Ok(params)
 }
 
-fn validate_json_content_type(headers: &[Header]) -> Result<(), (u16, &'static str)> {
+pub(crate) fn validate_json_content_type(headers: &[Header]) -> Result<(), (u16, &'static str)> {
     let mut content_types = headers
         .iter()
         .filter(|h| h.field.as_str().eq_ignore_ascii_case("Content-Type"));

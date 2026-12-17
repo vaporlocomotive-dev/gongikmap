@@ -61,11 +61,26 @@ impl<S: AsyncWrite + Unpin> WriteTimeoutStream<S> {
     fn poll_write_with_timeout<T>(
         &mut self,
         cx: &mut Context<'_>,
+        arm_on_ready: bool,
         op: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<std::io::Result<T>>,
     ) -> Poll<std::io::Result<T>> {
+        // Keep-alive is disabled, so each connection writes at most one buffered response.
+        // Arm a single total write deadline on the first non-empty write (or first Pending
+        // flush/shutdown) and never reset it on partial progress so a slow-read trickle
+        // client cannot hold a connection permit indefinitely.
+        if let Some(sleep) = self.write_sleep.as_ref() {
+            if tokio::time::Instant::now() >= sleep.deadline() {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "response write timed out",
+                )));
+            }
+        }
         match op(Pin::new(&mut self.inner), cx) {
             Poll::Ready(result) => {
-                self.write_sleep = None;
+                if arm_on_ready && self.write_sleep.is_none() {
+                    self.write_sleep = Some(Box::pin(tokio::time::sleep(self.write_timeout)));
+                }
                 Poll::Ready(result)
             }
             Poll::Pending => {
@@ -73,7 +88,6 @@ impl<S: AsyncWrite + Unpin> WriteTimeoutStream<S> {
                     .write_sleep
                     .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.write_timeout)));
                 if sleep.as_mut().poll(cx).is_ready() {
-                    self.write_sleep = None;
                     Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "response write timed out",
@@ -92,15 +106,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.poll_write_with_timeout(cx, |inner, cx| inner.poll_write(cx, buf))
+        self.poll_write_with_timeout(cx, !buf.is_empty(), |inner, cx| inner.poll_write(cx, buf))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.poll_write_with_timeout(cx, |inner, cx| inner.poll_flush(cx))
+        self.poll_write_with_timeout(cx, false, |inner, cx| inner.poll_flush(cx))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.poll_write_with_timeout(cx, |inner, cx| inner.poll_shutdown(cx))
+        self.poll_write_with_timeout(cx, false, |inner, cx| inner.poll_shutdown(cx))
     }
 
     fn poll_write_vectored(
@@ -108,7 +122,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutStream<S> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        self.poll_write_with_timeout(cx, |inner, cx| inner.poll_write_vectored(cx, bufs))
+        let non_empty = bufs.iter().any(|b| !b.is_empty());
+        self.poll_write_with_timeout(cx, non_empty, |inner, cx| {
+            inner.poll_write_vectored(cx, bufs)
+        })
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -175,7 +192,8 @@ async fn dispatch(
         declared_content_length = declared;
     }
     // Enforce DNS-rebinding Host, URI-authority, URI-length, /api/* origin, method,
-    // GET-body, and sensitive-query guards before reading bodies or consuming API slots.
+    // GET-body, sensitive-query, and POST Content-Type/empty-body guards before reading
+    // bodies or consuming API slots.
     if crate::has_disallowed_uri_authority(request.uri()) {
         return Ok(error(StatusCode::FORBIDDEN));
     }
@@ -209,6 +227,18 @@ async fn dispatch(
             StatusCode::BAD_REQUEST,
             crate::SENSITIVE_QUERY_ERROR,
         ));
+    }
+    if *request.method() == Method::POST {
+        if let Err((status, msg)) = crate::validate_json_content_type(&headers) {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+            return Ok(error_with_message(code, msg));
+        }
+        if declared_content_length == 0 {
+            return Ok(error_with_message(
+                StatusCode::BAD_REQUEST,
+                "JSON 객체가 필요합니다.",
+            ));
+        }
     }
     let (parts, mut body) = request.into_parts();
     let bytes = if parts.method == Method::GET {
@@ -395,7 +425,7 @@ mod tests {
         partial
             .write_all(
                 format!(
-                    "POST /api/search HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: 12\r\n\r\n{{"
+                    "POST /api/search HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{{"
                 )
                 .as_bytes(),
             )
@@ -599,6 +629,36 @@ mod tests {
                 ),
                 "HTTP/1.1 400",
             ),
+            (
+                format!(
+                    "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 50\r\n\r\n{{"
+                ),
+                "HTTP/1.1 415",
+            ),
+            (
+                format!(
+                    "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/plain\r\nContent-Length: 50\r\n\r\n{{"
+                ),
+                "HTTP/1.1 415",
+            ),
+            (
+                format!(
+                    "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{{"
+                ),
+                "HTTP/1.1 400",
+            ),
+            (
+                format!(
+                    "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                "HTTP/1.1 400",
+            ),
+            (
+                format!(
+                    "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                ),
+                "HTTP/1.1 400",
+            ),
         ] {
             let text = send_raw(raw.clone()).await;
             assert!(
@@ -639,6 +699,46 @@ mod tests {
             .expect("stalled response write should time out")
             .unwrap();
         drop(client);
+
+        // 1b) Trickle slow-read client (reads 1 byte faster than write_timeout) must NOT
+        //     reset the total response write deadline.
+        let (mut trickle_client, trickle_server_io) = tokio::io::duplex(64);
+        let trickle_server = tokio::spawn(serve_io(
+            trickle_server_io,
+            backend.clone(),
+            8770,
+            api_jobs.clone(),
+            false,
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+        ));
+        trickle_client
+            .write_all(
+                b"GET /competition.js HTTP/1.1\r\nHost: 127.0.0.1:8770\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let reader = tokio::spawn(async move {
+            let mut byte = [0u8; 1];
+            let mut total = 0usize;
+            while let Ok(1) = trickle_client.read(&mut byte).await {
+                total += 1;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            total
+        });
+        timeout(Duration::from_secs(2), trickle_server)
+            .await
+            .expect("trickle slow-read response write should hit total write deadline")
+            .unwrap();
+        let bytes_read = timeout(Duration::from_secs(2), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            bytes_read < include_bytes!("../web/competition.js").len(),
+            "trickle client should be cut off before full response transfer"
+        );
 
         // 2) A 0-byte idle TCP connection must time out and release its connection permit.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
