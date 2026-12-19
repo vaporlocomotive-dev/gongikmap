@@ -146,14 +146,19 @@ pub(crate) fn is_method_allowed(method: &Method, path: &str) -> bool {
     (*method == Method::GET && !post_only) || (*method == Method::POST && post_allowed)
 }
 
+fn contains_sensitive_key(params: &HashMap<String, String>) -> bool {
+    params.keys().any(|key| {
+        SENSITIVE_QUERY_KEYS
+            .iter()
+            .any(|sensitive| key.eq_ignore_ascii_case(sensitive))
+    })
+}
+
 pub(crate) fn has_sensitive_query_key(query_str: &str) -> bool {
     if query_str.is_empty() {
         return false;
     }
-    let params = parse_query(query_str);
-    SENSITIVE_QUERY_KEYS
-        .iter()
-        .any(|key| params.contains_key(*key))
+    contains_sensitive_key(&parse_query(query_str))
 }
 
 pub(crate) fn has_disallowed_uri_authority(uri: &hyper::Uri) -> bool {
@@ -501,10 +506,7 @@ pub(crate) fn parse_request_params(
     query_str: &str,
 ) -> Result<HashMap<String, String>, (u16, String)> {
     let mut params = parse_query(query_str);
-    if SENSITIVE_QUERY_KEYS
-        .iter()
-        .any(|key| params.contains_key(*key))
-    {
+    if contains_sensitive_key(&params) {
         return Err((400, SENSITIVE_QUERY_ERROR.into()));
     }
     if request.method() == Method::POST {
@@ -1115,6 +1117,28 @@ mod tests {
 
         let too_long_val = json!({"sigungu": "1".repeat(MAX_PARAM_VALUE_BYTES + 1)});
         assert!(merge_json_body(&mut p, &serde_json::to_vec(&too_long_val).unwrap()).is_err());
+    }
+
+    #[test]
+    fn sensitive_query_guard_ignores_case_and_encoded_keys() {
+        // PII keys must be rejected regardless of case or percent-encoding tricks.
+        assert!(has_sensitive_query_key("Address=11680"));
+        assert!(has_sensitive_query_key("MYSTACK=3"));
+        assert!(has_sensitive_query_key("Filters=mental"));
+        assert!(has_sensitive_query_key("INSTADDRESS=x"));
+        assert!(has_sensitive_query_key("ad%64ress=%EC%84%9C%EC%9A%B8"));
+        assert!(has_sensitive_query_key("sigungu=11680&MyStack=1"));
+        assert!(!has_sensitive_query_key("sigungu=11680&year=2026"));
+
+        let backend = Backend::new(KakaoKey::from_option(None));
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/api/competition?sigungu=11680&Address=%EC%84%9C%EC%9A%B8")
+            .header("Host", "127.0.0.1:8770")
+            .body(Vec::new())
+            .unwrap();
+        let response = handle_request_with_policy(request, &backend, 8770, false);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
