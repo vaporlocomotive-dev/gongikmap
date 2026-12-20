@@ -724,11 +724,24 @@ struct PublicTrafficRoute {
 #[serde(rename_all = "camelCase")]
 struct PublicTrafficProps {
     #[serde(rename = "type", default)]
-    route_type: String,
+    route_type: Option<String>,
     total_time: Option<f64>,
-    #[serde(default)]
-    transfers: i64,
+    #[serde(default, deserialize_with = "deserialize_opt_numeric_i64")]
+    transfers: Option<i64>,
     fare: Option<PublicTrafficFare>,
+}
+
+pub(crate) fn value_to_i64(value: &serde_json::Value) -> Option<i64> {
+    let n = value.as_number()?;
+    if let Some(i) = n.as_i64() {
+        Some(i)
+    } else if let Some(u) = n.as_u64() {
+        Some(i64::try_from(u).unwrap_or(i64::MAX))
+    } else {
+        n.as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| f.round() as i64)
+    }
 }
 
 fn deserialize_opt_numeric_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
@@ -738,18 +751,8 @@ where
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     match value {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::Number(n)) => {
-            if let Some(i) = n.as_i64() {
-                Ok(Some(i))
-            } else if let Some(u) = n.as_u64() {
-                Ok(Some(i64::try_from(u).unwrap_or(i64::MAX)))
-            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
-                Ok(Some(f.round() as i64))
-            } else {
-                Ok(None)
-            }
-        }
-        _ => Err(serde::de::Error::custom("expected numeric fare value")),
+        Some(v @ serde_json::Value::Number(_)) => Ok(value_to_i64(&v)),
+        _ => Err(serde::de::Error::custom("expected numeric value")),
     }
 }
 
@@ -2377,8 +2380,8 @@ pub fn parse_publictraffic_response(
         Some(TransitRoute {
             minutes: round_1dp(best_secs / 60.0),
             fare,
-            transfers: props.transfers.max(0),
-            mode: props.route_type.clone(),
+            transfers: props.transfers.unwrap_or(0).max(0),
+            mode: props.route_type.clone().unwrap_or_default(),
         }),
         None,
     ))
@@ -4300,5 +4303,20 @@ mod tests {
         let (route2, reason2) = parse_publictraffic_response(float_min_fare).unwrap();
         assert_eq!(reason2, None);
         assert_eq!(route2.unwrap().fare, 1251);
+
+        // PublicTrafficProps accepts float/null transfers and null route type
+        let float_transfers = r#"{"status":"OK","routes":[{"properties":{"totalTime":600,"type":null,"transfers":2.0,"fare":{"value":1500.0}}}]}"#;
+        let (route3, reason3) = parse_publictraffic_response(float_transfers).unwrap();
+        assert_eq!(reason3, None);
+        let route3 = route3.unwrap();
+        assert_eq!(
+            (route3.transfers, route3.fare, route3.mode.as_str()),
+            (2, 1500, "")
+        );
+
+        let null_transfers = r#"{"status":"OK","routes":[{"properties":{"totalTime":600,"type":"BUS","transfers":null,"fare":{"value":1400}}}]}"#;
+        let (route4, reason4) = parse_publictraffic_response(null_transfers).unwrap();
+        assert_eq!(reason4, None);
+        assert_eq!(route4.unwrap().transfers, 0);
     }
 }

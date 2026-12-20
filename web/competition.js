@@ -1212,11 +1212,15 @@
       const reset = element("button", "로컬 필터 초기화", "secondary-action");
       reset.type = "button";
       reset.onclick = () => {
+        const wasPasted = Boolean(report?.isPasted);
         search.value = "";
         calendar.apply({month: "", budae: "all", serviceField: ""});
         byId("comp-seon").value = "all";
         byId("filter-reset-btn").click();
-        loadCompetition(!report.isPasted);
+        if (!wasPasted && !pending) {
+          if (report) renderRows();
+          else loadCompetition(true);
+        }
       };
       empty.append(reset);
     }

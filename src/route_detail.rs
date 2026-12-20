@@ -6,8 +6,8 @@ use serde_json::Value;
 use crate::commute_zone::{fetch_slots, required_address};
 use crate::service::{
     clean_geocode_address, geocode_origin_error, haversine_m, round_1dp, route_result,
-    validate_short_text, workplace_note, Backend, CarRoute, GeocodedPoint, SearchError,
-    TransitRoute, KAKAO_KEY_MISSING_ERROR, TRANSIT_REASON_KEY_MISSING,
+    validate_short_text, value_to_i64, workplace_note, Backend, CarRoute, GeocodedPoint,
+    SearchError, TransitRoute, KAKAO_KEY_MISSING_ERROR, TRANSIT_REASON_KEY_MISSING,
     TRANSIT_REASON_UPSTREAM_ERROR,
 };
 
@@ -123,12 +123,11 @@ pub(crate) fn parse_publictraffic_detail(
     let summary = TransitRoute {
         minutes: round_1dp(seconds / 60.0),
         mode: label(&p["type"]).into(),
-        fare: fare["value"]
-            .as_i64()
-            .or_else(|| fare["min"].as_i64())
+        fare: value_to_i64(&fare["value"])
+            .or_else(|| value_to_i64(&fare["min"]))
             .unwrap_or_default()
             .max(0),
-        transfers: p["transfers"].as_i64().unwrap_or_default().max(0),
+        transfers: value_to_i64(&p["transfers"]).unwrap_or_default().max(0),
     };
     let steps = list(&route["steps"])
         .iter()
@@ -758,5 +757,44 @@ mod tests {
                 "{plus_query}"
             );
         }
+    }
+
+    #[test]
+    fn publictraffic_detail_parses_float_fare_and_transfers() {
+        let float_value = json!({
+            "status": "OK",
+            "routes": [{
+                "properties": {
+                    "type": "SUBWAY",
+                    "totalTime": 600,
+                    "transfers": 2.0,
+                    "fare": {"value": 1500.0}
+                },
+                "steps": []
+            }]
+        });
+        let detail = parse_publictraffic_detail(&float_value.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.summary.fare, 1500);
+        assert_eq!(detail.summary.transfers, 2);
+
+        let float_min = json!({
+            "status": "OK",
+            "routes": [{
+                "properties": {
+                    "type": "BUS",
+                    "totalTime": 420,
+                    "transfers": 1.0,
+                    "fare": {"min": 1250.6}
+                },
+                "steps": []
+            }]
+        });
+        let detail2 = parse_publictraffic_detail(&float_min.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail2.summary.fare, 1251);
+        assert_eq!(detail2.summary.transfers, 1);
     }
 }
