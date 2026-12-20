@@ -237,9 +237,20 @@
     }
     try {
       const fields = Object.fromEntries(Object.entries(params).filter(([, v]) => v != null && v !== ""));
-      // Published addresses can include lengthy assignment notes. Look these up by institution code.
-      if (fields.code && fields.sigungu && new TextEncoder().encode(fields.instAddress || "").length > 256) {
+      // Published addresses and assignment notes can exceed length limits or contain control chars.
+      // When code+sigungu are available, let the server resolve them authoritatively.
+      const encoder = new TextEncoder();
+      if (
+        fields.code &&
+        fields.sigungu &&
+        (!fields.instAddress ||
+          encoder.encode(fields.instAddress).length > 256 ||
+          /[\u0000-\u001f\u007f]/.test(fields.instAddress) ||
+          encoder.encode(fields.workplaceNote || "").length > 256 ||
+          /[\u0000-\u001f\u007f]/.test(fields.workplaceNote || ""))
+      ) {
         delete fields.instAddress;
+        delete fields.workplaceNote;
       }
       const data = await requestJson("/api/route-detail", {signal: req.signal, body: fields});
       if (!req.signal.aborted) {

@@ -282,19 +282,28 @@ fn parse_request(p: &HashMap<String, String>) -> Result<Request<'_>, SearchError
             "기관 주소 또는 시·군·구와 기관 코드가 필요합니다.".into(),
         ));
     }
-    let name = match p.get("name") {
-        Some(raw) => validate_short_text(raw, MAX_NAME_BYTES, "기관명")
-            .map_err(SearchError::BadRequest)?
-            .to_owned(),
-        None => String::new(),
-    };
-    let workplace_note_val = match p.get("workplaceNote") {
-        Some(raw) => {
-            let trimmed = validate_short_text(raw, MAX_WORKPLACE_NOTE_BYTES, "근무지 안내")
-                .map_err(SearchError::BadRequest)?;
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    let lookup_by_code = inst_address.is_empty();
+    let name = if lookup_by_code {
+        String::new()
+    } else {
+        match p.get("name") {
+            Some(raw) => validate_short_text(raw, MAX_NAME_BYTES, "기관명")
+                .map_err(SearchError::BadRequest)?
+                .to_owned(),
+            None => String::new(),
         }
-        None => None,
+    };
+    let workplace_note_val = if lookup_by_code {
+        None
+    } else {
+        match p.get("workplaceNote") {
+            Some(raw) => {
+                let trimmed = validate_short_text(raw, MAX_WORKPLACE_NOTE_BYTES, "근무지 안내")
+                    .map_err(SearchError::BadRequest)?;
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            None => None,
+        }
     };
     Ok(Request {
         address,
@@ -530,6 +539,30 @@ mod tests {
             parse_request(&long_note),
             Err(SearchError::BadRequest(_))
         ));
+        let ctl_note = HashMap::from([
+            ("address".into(), "x".into()),
+            ("instAddress".into(), "A".into()),
+            ("workplaceNote".into(), "근무지\n줄바꿈\t탭".into()),
+        ]);
+        assert!(matches!(
+            parse_request(&ctl_note),
+            Err(SearchError::BadRequest(_))
+        ));
+        let lookup_with_long_note = HashMap::from([
+            ("address".into(), "x".into()),
+            ("sigungu".into(), "11680".into()),
+            ("code".into(), "30000556".into()),
+            ("name".into(), "n".repeat(MAX_NAME_BYTES + 1)),
+            (
+                "workplaceNote".into(),
+                format!("{}\n\t{}", "가".repeat(120), "나".repeat(50)),
+            ),
+        ]);
+        let parsed_lookup = parse_request(&lookup_with_long_note).unwrap();
+        assert_eq!(parsed_lookup.dest.code, Some(30000556));
+        assert!(parsed_lookup.dest.address.is_empty());
+        assert!(parsed_lookup.dest.name.is_empty());
+        assert!(parsed_lookup.dest.workplace_note.is_none());
     }
 
     #[test]

@@ -93,7 +93,7 @@ impl KakaoKey {
         Self::load_from_checked(|k| std::env::var(k).ok(), &paths)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn load_from<F>(env_get: F, secret_paths: &[PathBuf]) -> Self
     where
         F: Fn(&str) -> Option<String>,
@@ -4076,17 +4076,28 @@ mod tests {
 
     #[test]
     fn default_secret_paths_rejects_empty_relative_and_traversal_home() {
+        let valid_home = std::env::temp_dir().join("gongikmap-home-test");
+        let valid_home_str = valid_home.to_str().expect("UTF-8 temp dir");
+        let parent_traversal = valid_home.join("..").join("etc");
+        let trailing_parent = valid_home.join("..");
+        let with_newline = format!("{valid_home_str}\n");
+        let with_nul = format!("{valid_home_str}\0");
+        let with_del = format!("{valid_home_str}\x7f");
         for bad_home in [
             None,
             Some(""),
             Some("."),
             Some("./home"),
             Some("relative/home"),
-            Some("/tmp/../etc"),
-            Some("/tmp/test-home/.."),
-            Some("/Users/example\n"),
-            Some("/Users/example\0"),
-            Some("/Users/example\x7f"),
+            Some(parent_traversal.to_str().expect("UTF-8 traversal path")),
+            Some(
+                trailing_parent
+                    .to_str()
+                    .expect("UTF-8 trailing parent path"),
+            ),
+            Some(with_newline.as_str()),
+            Some(with_nul.as_str()),
+            Some(with_del.as_str()),
         ] {
             assert!(
                 default_secret_paths_from(bad_home).is_empty(),
@@ -4094,10 +4105,8 @@ mod tests {
             );
         }
         assert_eq!(
-            default_secret_paths_from(Some("/Users/example")),
-            vec![PathBuf::from(
-                "/Users/example/.config/gongikmap/secrets.env"
-            )]
+            default_secret_paths_from(Some(valid_home_str)),
+            vec![valid_home.join(".config/gongikmap/secrets.env")]
         );
     }
 

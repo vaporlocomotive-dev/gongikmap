@@ -344,9 +344,18 @@ test("rejects oversized CSV and TSV row (>5000) and column (>64) counts in linea
   const exactRowsTsv = "기관명\t소집일\t공석\t1지망\n" + "A\t2027-03-18\t1\t5\n".repeat(4999);
   assert.equal(parsePastedCompetition(exactRowsTsv).items.length, 4999);
 
+  // Quoted multiline CSV with >5000 physical lines but <=5000 logical rows is accepted
+  const multilineCsv = "기관명,소집일,공석,1지망\n" + '"강남\n구청",2027-03-18,1,5\n'.repeat(3000);
+  const mlStart = Date.now();
+  const mlParsed = parsePastedCompetition(multilineCsv);
+  assert.equal(mlParsed.items.length, 3000);
+  assert.equal(mlParsed.items[0].insName, "강남\n구청");
+  assert.ok(Date.now() - mlStart < 500, "multiline CSV parsing exceeded 500ms");
+
   // Oversized rows (>5000) and columns (>64) are rejected in linear time
   const cases = [
     ["csv_rows_5001", "기관명,소집일,공석,1지망\n" + "A,2027-03-18,1,5\n".repeat(5000), /5000행/],
+    ["csv_multiline_rows_5001", "기관명,소집일,공석,1지망\n" + '"A\nB",2027-03-18,1,5\n'.repeat(5000), /5000행/],
     ["tsv_rows_5001", "기관명\t소집일\t공석\t1지망\n" + "A\t2027-03-18\t1\t5\n".repeat(5000), /5000행/],
     ["csv_cols_65", "기관명,소집일,공석,1지망" + ",x".repeat(61) + "\nA,2027-03-18,1,5" + ",1".repeat(61), /64열/],
     ["tsv_cols_65", "기관명\t소집일\t공석\t1지망" + "\tx".repeat(61) + "\nA\t2027-03-18\t1\t5" + "\t1".repeat(61), /64열/],

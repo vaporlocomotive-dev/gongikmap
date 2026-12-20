@@ -251,9 +251,28 @@
     return rows;
   }
 
+  function hasNonBlankTabLine(text) {
+    let idx = text.indexOf("\t");
+    while (idx !== -1) {
+      let lineStart = idx;
+      while (lineStart > 0 && text.charCodeAt(lineStart - 1) !== 10 && text.charCodeAt(lineStart - 1) !== 13) {
+        lineStart--;
+      }
+      let lineEnd = idx + 1;
+      while (lineEnd < text.length && text.charCodeAt(lineEnd) !== 10 && text.charCodeAt(lineEnd) !== 13) {
+        lineEnd++;
+      }
+      if (text.slice(lineStart, lineEnd).trim() !== "") return true;
+      idx = text.indexOf("\t", lineEnd);
+    }
+    return false;
+  }
+
   function splitPlainTableRows(text) {
+    if (!hasNonBlankTabLine(text)) {
+      return parseCsvRows(text);
+    }
     const lines = [];
-    let hasTab = false;
     let start = 0;
     const len = text.length;
     while (start <= len) {
@@ -268,25 +287,21 @@
         if (lines.length >= MAX_PASTE_ROWS) {
           throw new Error(`붙여넣은 표의 행 수가 너무 많습니다 (최대 ${MAX_PASTE_ROWS}행).`);
         }
-        if (!hasTab && line.includes("\t")) hasTab = true;
         lines.push(line);
       }
       if (end >= len) break;
       start = end + (text.charCodeAt(end) === 13 && text.charCodeAt(end + 1) === 10 ? 2 : 1);
     }
-    if (hasTab) {
-      return lines.map((line) => {
-        const parts = line.split("\t", MAX_PASTE_COLS + 1);
-        if (parts.length > MAX_PASTE_COLS) {
-          throw new Error(`붙여넣은 표의 열 수가 너무 많습니다 (최대 ${MAX_PASTE_COLS}열).`);
-        }
-        return parts.map((cell) => {
-          const t = cell.trim();
-          return t.length >= 2 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/""/g, '"').trim() : t;
-        });
+    return lines.map((line) => {
+      const parts = line.split("\t", MAX_PASTE_COLS + 1);
+      if (parts.length > MAX_PASTE_COLS) {
+        throw new Error(`붙여넣은 표의 열 수가 너무 많습니다 (최대 ${MAX_PASTE_COLS}열).`);
+      }
+      return parts.map((cell) => {
+        const t = cell.trim();
+        return t.length >= 2 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/""/g, '"').trim() : t;
       });
-    }
-    return parseCsvRows(text);
+    });
   }
 
   function normalizeDateCell(cell) {
