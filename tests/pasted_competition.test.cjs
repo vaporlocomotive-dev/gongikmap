@@ -250,3 +250,103 @@ test("handles adversarial 512KB malformed HTML and extreme spans in linear time"
   assert.equal(parsed.items[0].insName, "강남구청<span");
   assert.equal(parsed.items[1].insName, "서초구청");
 });
+
+test("handles date/header ReDoS payloads in linear time", () => {
+  const redosDate = "복무기관명\t소집일자\t공석\t1지망\n강남구청\t" + "a" + " ".repeat(50000) + "(월)" + " ".repeat(50000) + "x\t1\t5";
+  const redosHeader = "복무기관명\t소집일자\t공석\t1지망\t" + "(단위".repeat(100000) + "\n강남구청\t2027-03-18\t1\t5\t비고";
+
+  const t1 = Date.now();
+  assert.throws(() => parsePastedCompetition(redosDate), /인식할 수 있는 접수현황 행이 없습니다/);
+  assert.ok(Date.now() - t1 < 500, `redosDate took ${Date.now() - t1}ms`);
+
+  const t2 = Date.now();
+  const headerParsed = parsePastedCompetition(redosHeader);
+  assert.ok(Date.now() - t2 < 500, `redosHeader took ${Date.now() - t2}ms`);
+  assert.equal(headerParsed.items.length, 1);
+  assert.equal(headerParsed.items[0].insName, "강남구청");
+});
+
+test("handles CSV mid-field quotes, UTF-8 BOM, zero vacancy, invalid dates, and bare 3/2/1/0 headers", () => {
+  // Mid-field unescaped quote in CSV does not swallow subsequent columns/rows
+  const midQuoteCsv = [
+    "복무기관명,소집일자,공석,1지망",
+    '강남"구청,2027-03-18,2,10',
+    "서초구청,2027-04-01,1,5",
+  ].join("\n");
+  const midQuoteParsed = parsePastedCompetition(midQuoteCsv);
+  assert.equal(midQuoteParsed.items.length, 2);
+  assert.equal(midQuoteParsed.items[0].insName, '강남"구청');
+  assert.equal(midQuoteParsed.items[0].firstChoiceApplicants, 10);
+  assert.equal(midQuoteParsed.items[1].insName, "서초구청");
+
+  // UTF-8 BOM prefix on both TSV and CSV
+  const bomTsv = "\uFEFF복무기관명\t소집일자\t공석\t1지망\n강남구청\t2027-03-18\t2\t4";
+  const bomCsv = "\uFEFF복무기관명,소집일자,공석,1지망\n서초구청,2027-04-15,3,6";
+  assert.equal(parsePastedCompetition(bomTsv).items[0].insName, "강남구청");
+  assert.equal(parsePastedCompetition(bomCsv).items[0].insName, "서초구청");
+
+  // vacancy === 0 row: excluded from lowCompetitionSlots and rates remain 0
+  const zeroVacancy = [
+    "복무기관명\t소집일자\t공석\t1지망\t2지망\t원천분류3\t2스택\t1스택\t0스택",
+    "강남구청\t2027-05-01\t0\t5\t2\t1\t1\t1\t2",
+  ].join("\n");
+  const zeroParsed = parsePastedCompetition(zeroVacancy);
+  assert.equal(zeroParsed.items.length, 1);
+  assert.equal(zeroParsed.items[0].vacancy, 0);
+  assert.equal(zeroParsed.items[0].firstChoiceRate, 0);
+  assert.equal(zeroParsed.items[0].secondChoiceRate, 0);
+  assert.equal(zeroParsed.items[0].maxStackRate, 0);
+  assert.equal(zeroParsed.summary.lowCompetitionSlots, 0);
+  assert.equal(zeroParsed.summary.avgFirstChoiceRate, 0);
+
+  // Invalid calendar date 2027-02-29 is rejected
+  const invalidDate = "복무기관명\t소집일자\t공석\t1지망\n강남구청\t2027-02-29\t1\t5";
+  assert.throws(() => parsePastedCompetition(invalidDate), /인식할 수 있는 접수현황 행이 없습니다/);
+
+  // Bare 3/2/1/0 header fallback (first and second choice)
+  const bareStacks = [
+    "복무기관명\t소집일자\t공석\t3\t2\t1\t0\t3\t2\t1\t0",
+    "강남구청\t2027-06-10\t2\t1\t2\t3\t4\t0\t1\t1\t2",
+  ].join("\n");
+  const bareParsed = parsePastedCompetition(bareStacks);
+  assert.equal(bareParsed.items.length, 1);
+  assert.equal(bareParsed.items[0].hasStackBreakdown, true);
+  assert.equal(bareParsed.items[0].hasSecondStackBreakdown, true);
+  assert.equal(bareParsed.items[0].firstChoiceApplicants, 10);
+  assert.equal(bareParsed.items[0].first3, 1);
+  assert.equal(bareParsed.items[0].secondChoiceApplicants, 4);
+  assert.equal(bareParsed.items[0].second0, 2);
+});
+
+test("rejects oversized CSV and TSV row (>5000) and column (>64) counts in linear time", () => {
+  // Exact boundary (5000 rows, 64 cols) is accepted for both CSV and TSV
+  const exactColsHeaderCsv = ["복무기관명", "소집일자", "공석", "1지망", ...Array.from({ length: 60 }, (_, i) => `c${i}`)].join(",");
+  const exactColsRowCsv = ["강남구청", "2027-03-18", "1", "5", ...Array(60).fill("")].join(",");
+  assert.equal(parsePastedCompetition(`${exactColsHeaderCsv}\n${exactColsRowCsv}`).items.length, 1);
+
+  const exactColsHeaderTsv = ["복무기관명", "소집일자", "공석", "1지망", ...Array.from({ length: 60 }, (_, i) => `c${i}`)].join("\t");
+  const exactColsRowTsv = ["강남구청", "2027-03-18", "1", "5", ...Array(60).fill("")].join("\t");
+  assert.equal(parsePastedCompetition(`${exactColsHeaderTsv}\n${exactColsRowTsv}`).items.length, 1);
+
+  const exactRowsCsv = "기관명,소집일,공석,1지망\n" + "A,2027-03-18,1,5\n".repeat(4999);
+  assert.equal(parsePastedCompetition(exactRowsCsv).items.length, 4999);
+
+  const exactRowsTsv = "기관명\t소집일\t공석\t1지망\n" + "A\t2027-03-18\t1\t5\n".repeat(4999);
+  assert.equal(parsePastedCompetition(exactRowsTsv).items.length, 4999);
+
+  // Oversized rows (>5000) and columns (>64) are rejected in linear time
+  const cases = [
+    ["csv_rows_5001", "기관명,소집일,공석,1지망\n" + "A,2027-03-18,1,5\n".repeat(5000), /5000행/],
+    ["tsv_rows_5001", "기관명\t소집일\t공석\t1지망\n" + "A\t2027-03-18\t1\t5\n".repeat(5000), /5000행/],
+    ["csv_cols_65", "기관명,소집일,공석,1지망" + ",x".repeat(61) + "\nA,2027-03-18,1,5" + ",1".repeat(61), /64열/],
+    ["tsv_cols_65", "기관명\t소집일\t공석\t1지망" + "\tx".repeat(61) + "\nA\t2027-03-18\t1\t5" + "\t1".repeat(61), /64열/],
+    ["csv_many_commas", "a" + ",".repeat(200000) + "b", /64열/],
+    ["tsv_many_tabs", "a" + "\t".repeat(200000) + "b", /64열/],
+  ];
+  for (const [name, payload, pattern] of cases) {
+    const start = Date.now();
+    assert.throws(() => parsePastedCompetition(payload), pattern, name);
+    const elapsed = Date.now() - start;
+    assert.ok(elapsed < 500, `${name} took ${elapsed}ms`);
+  }
+});
