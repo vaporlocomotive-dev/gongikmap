@@ -202,19 +202,15 @@ fn validate_api_origin_policy(
     validated_host: &str,
     require_same_origin: bool,
 ) -> bool {
-    let mut has_same_site = false;
-    for value in headers
+    let mut sites = headers
         .iter()
         .filter(|h| h.field.equiv("Sec-Fetch-Site"))
-        .map(|h| h.value.as_str())
-    {
-        if !matches!(value, "same-origin" | "none") {
-            return false;
-        }
-        if value == "same-origin" {
-            has_same_site = true;
-        }
+        .map(|h| h.value.as_str());
+    let site = sites.next();
+    if sites.next().is_some() || site.is_some_and(|v| !matches!(v, "same-origin" | "none")) {
+        return false;
     }
+    let has_same_site = site == Some("same-origin");
 
     let bare_port80 = validated_host.strip_suffix(":80");
     let matches_expected = |value: &str, suffix_ok: bool| {
@@ -277,6 +273,66 @@ fn handle_request(request: Request, backend: &Backend, port: u16, active_api: &A
     handle_request_with_policy(request, backend, port, active_api, false);
 }
 
+fn supports_post(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/search"
+            | "/api/institution-catalog"
+            | "/api/competition"
+            | "/api/commute-zone"
+            | "/api/route-detail"
+            | "/api/portfolio"
+            | "/api/compare"
+    )
+}
+
+fn parse_positive_u32(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u32>().ok().filter(|v| *v > 0)
+}
+
+fn parse_positive_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|v| *v > 0)
+}
+
+fn validate_post_headers(request: &Request) -> Result<bool, String> {
+    let mut content_types = request
+        .headers()
+        .iter()
+        .filter(|h| h.field.equiv("Content-Type"))
+        .map(|h| h.value.as_str().split(';').next().unwrap_or("").trim());
+    let Some(media_type) = content_types.next() else {
+        return Err("Content-Type 헤더가 필요합니다.".into());
+    };
+    if content_types.next().is_some() {
+        return Err("단일 Content-Type 헤더가 필요합니다.".into());
+    }
+    let json = if media_type.eq_ignore_ascii_case("application/json") {
+        true
+    } else if media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        false
+    } else {
+        return Err(
+            "Content-Type은 application/json 또는 application/x-www-form-urlencoded여야 합니다."
+                .into(),
+        );
+    };
+    if request
+        .body_length()
+        .is_some_and(|len| len > MAX_POST_BODY_BYTES)
+    {
+        return Err("요청 본문이 너무 큽니다.".into());
+    }
+    Ok(json)
+}
+
 fn handle_request_with_policy(
     mut request: Request,
     backend: &Backend,
@@ -295,135 +351,146 @@ fn handle_request_with_policy(
     }
 
     let raw_url = request.url().to_string();
+    if !raw_url.starts_with('/') {
+        respond_json(request, 403, &json!({ "error": "Forbidden" }));
+        return;
+    }
     let (path, query_str) = match raw_url.split_once('?') {
         Some((p, q)) => (p, q),
         None => (raw_url.as_str(), ""),
     };
 
-    let is_api = path.starts_with("/api/");
+    let is_api = path == "/api" || path.starts_with("/api/");
     if is_api
         && !validate_api_origin_policy(request.headers(), &validated_host, require_same_origin)
     {
         return respond_json(request, 403, &json!({ "error": "Forbidden" }));
     }
-    if !(*request.method() == Method::Get
-        || (*request.method() == Method::Post
-            && matches!(
-                path,
-                "/api/search"
-                    | "/api/institution-catalog"
-                    | "/api/competition"
-                    | "/api/commute-zone"
-                    | "/api/route-detail"
-                    | "/api/portfolio"
-                    | "/api/compare"
-            )))
-    {
-        return respond_json(request, 405, &json!({"error":"Method not allowed"}));
+    let post_allowed = supports_post(path);
+    if !(*request.method() == Method::Get || (*request.method() == Method::Post && post_allowed)) {
+        let mut resp = build_json_response(405, &json!({"error":"Method not allowed"}));
+        add_header(
+            &mut resp,
+            "Allow",
+            if post_allowed { "GET, POST" } else { "GET" },
+        );
+        let _ = request.respond(resp);
+        return;
     }
-    // Keep workers available to serve the page when upstream lookups are slow.
-    let _api_permit = if is_api {
-        let Some(permit) = ApiPermit::acquire(active_api) else {
-            return respond_json(
+
+    if !is_api {
+        match path {
+            "/portfolio_compare.js" => serve_static(
                 request,
-                503,
-                &json!({"error":"조회 요청이 많습니다. 잠시 후 다시 시도해 주세요."}),
-            );
-        };
-        Some(permit)
+                include_bytes!("../web/portfolio_compare.js"),
+                "application/javascript; charset=utf-8",
+            ),
+            "/zone_map.js" => serve_static(
+                request,
+                include_bytes!("../web/zone_map.js"),
+                "application/javascript; charset=utf-8",
+            ),
+            "/" | "/index.html" => serve_static(
+                request,
+                include_bytes!("../web/index.html"),
+                "text/html; charset=utf-8",
+            ),
+            "/app.js" => serve_static(
+                request,
+                include_bytes!("../web/app.js"),
+                "application/javascript; charset=utf-8",
+            ),
+            "/style.css" => serve_static(
+                request,
+                include_bytes!("../web/style.css"),
+                "text/css; charset=utf-8",
+            ),
+            "/favicon.ico" => {
+                let _ = request.respond(build_favicon_response());
+            }
+            "/competition.js" => serve_static(
+                request,
+                include_bytes!("../web/competition.js"),
+                "application/javascript; charset=utf-8",
+            ),
+            _ => respond_json(request, 404, &json!({ "error": "Not found" })),
+        }
+        return;
+    }
+
+    let post_json = if request.method() == &Method::Post {
+        match validate_post_headers(&request) {
+            Ok(json) => Some(json),
+            Err(error) => return respond_json(request, 400, &json!({ "error": error })),
+        }
     } else {
         None
     };
-    let params = match parse_request_params(&mut request, query_str) {
-        Ok(p) => p,
-        Err(error) => return respond_json(request, 400, &json!({ "error": error })),
-    };
 
+    // Keep workers available to serve the page when upstream lookups are slow.
+    let Some(api_permit) = ApiPermit::acquire(active_api) else {
+        return respond_json(
+            request,
+            503,
+            &json!({"error":"조회 요청이 많습니다. 잠시 후 다시 시도해 주세요."}),
+        );
+    };
+    let response = match parse_request_params(&mut request, query_str, post_json) {
+        Ok(params) => handle_api_request(path, &params, backend),
+        Err(error) => build_json_response(400, &json!({ "error": error })),
+    };
+    drop(api_permit);
+    let _ = request.respond(response);
+}
+
+fn handle_api_request(
+    path: &str,
+    params: &HashMap<String, String>,
+    backend: &Backend,
+) -> Response<Cursor<Vec<u8>>> {
     match path {
-        "/api/commute-zone" => respond_result(request, commute_zone::search(backend, &params)),
-        "/api/route-detail" => respond_result(request, route_detail::detail(backend, &params)),
-        "/api/portfolio" => respond_result(request, portfolio::portfolio(backend, &params)),
-        "/api/compare" => respond_result(request, portfolio::compare(backend, &params)),
-        "/portfolio_compare.js" => serve_static(
-            request,
-            include_bytes!("../web/portfolio_compare.js"),
-            "application/javascript; charset=utf-8",
-        ),
-        "/zone_map.js" => serve_static(
-            request,
-            include_bytes!("../web/zone_map.js"),
-            "application/javascript; charset=utf-8",
-        ),
-        "/" | "/index.html" => serve_static(
-            request,
-            include_bytes!("../web/index.html"),
-            "text/html; charset=utf-8",
-        ),
-        "/app.js" => serve_static(
-            request,
-            include_bytes!("../web/app.js"),
-            "application/javascript; charset=utf-8",
-        ),
-        "/style.css" => serve_static(
-            request,
-            include_bytes!("../web/style.css"),
-            "text/css; charset=utf-8",
-        ),
-        "/favicon.ico" => {
-            let _ = request.respond(build_favicon_response());
-        }
-        "/competition.js" => serve_static(
-            request,
-            include_bytes!("../web/competition.js"),
-            "application/javascript; charset=utf-8",
-        ),
-        "/api/competition" => respond_result(request, competition::competition(backend, &params)),
+        "/api/commute-zone" => build_result_response(commute_zone::search(backend, params)),
+        "/api/route-detail" => build_result_response(route_detail::detail(backend, params)),
+        "/api/portfolio" => build_result_response(portfolio::portfolio(backend, params)),
+        "/api/compare" => build_result_response(portfolio::compare(backend, params)),
+        "/api/competition" => build_result_response(competition::competition(backend, params)),
         "/api/institution-catalog" => {
-            let Some(sigungu_code) = params
-                .get("sigungu")
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .filter(|v| *v > 0)
+            let Some(sigungu_code) = params.get("sigungu").and_then(|s| parse_positive_u32(s))
             else {
-                respond_json(
-                    request,
+                return build_json_response(
                     400,
                     &json!({ "error": "유효한 sigungu 코드가 필요합니다." }),
                 );
-                return;
             };
             let address = params.get("address").map(String::as_str);
-            respond_result(request, backend.institution_catalog(sigungu_code, address));
+            build_result_response(backend.institution_catalog(sigungu_code, address))
         }
-        "/api/institution-history" => {
-            respond_result(request, competition::history(backend, &params))
-        }
+        "/api/institution-history" => build_result_response(competition::history(backend, params)),
         "/api/service-fields" => {
             let Some(codes) = params
                 .get("codes")
                 .and_then(|s| {
                     s.split(',')
                         .take(81)
-                        .map(|v| v.trim().parse::<u64>().ok().filter(|c| *c > 0))
+                        .map(parse_positive_u64)
                         .collect::<Option<Vec<_>>>()
                 })
                 .filter(|v| (1..=80).contains(&v.len()))
             else {
-                return respond_json(
-                    request,
+                return build_json_response(
                     400,
                     &json!({"error":"기관 코드를 1~80개 입력해 주세요."}),
                 );
             };
             let fields = backend.fetch_service_fields_for_codes(&codes);
-            respond_json(
-                request,
+            build_json_response(
                 200,
                 &json!({"allFields":service::all_fields(&fields),"fieldsByCode":fields}),
-            );
+            )
         }
         "/api/sigungus" => match backend.fetch_sigungus() {
-            Ok(resp) => respond_json(request, 200, &resp),
-            Err(_) => respond_json(request, 502, &json!({ "error": "자치구 목록 조회 실패" })),
+            Ok(resp) => build_json_response(200, &resp),
+            Err(_) => build_json_response(502, &json!({ "error": "자치구 목록 조회 실패" })),
         },
         "/api/search" => {
             let address = params
@@ -431,24 +498,18 @@ fn handle_request_with_policy(
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty());
             let Some(address) = address else {
-                respond_json(
-                    request,
+                return build_json_response(
                     400,
                     &json!({ "error": "address 파라미터가 필요합니다." }),
                 );
-                return;
             };
 
-            let sigungu = params
-                .get("sigungu")
-                .and_then(|s| s.trim().parse::<u32>().ok());
-            let Some(sigungu_code) = sigungu else {
-                respond_json(
-                    request,
+            let Some(sigungu_code) = params.get("sigungu").and_then(|s| parse_positive_u32(s))
+            else {
+                return build_json_response(
                     400,
                     &json!({ "error": "유효한 sigungu 코드가 필요합니다." }),
                 );
-                return;
             };
 
             let limit = match params.get("limit").map(|s| s.trim()) {
@@ -457,12 +518,10 @@ fn handle_request_with_policy(
                 Some("20") => 20usize,
                 Some("30") => 30usize,
                 _ => {
-                    respond_json(
-                        request,
+                    return build_json_response(
                         400,
                         &json!({ "error": "limit는 10, 20, 30 중 하나여야 합니다." }),
                     );
-                    return;
                 }
             };
 
@@ -471,8 +530,7 @@ fn handle_request_with_policy(
             ) {
                 Ok(f) => f,
                 Err(msg) => {
-                    respond_json(request, 400, &json!({ "error": msg }));
-                    return;
+                    return build_json_response(400, &json!({ "error": msg }));
                 }
             };
 
@@ -480,12 +538,10 @@ fn handle_request_with_policy(
                 None | Some("") | Some("true") | Some("1") => true,
                 Some("false") | Some("0") => false,
                 _ => {
-                    respond_json(
-                        request,
+                    return build_json_response(
                         400,
                         &json!({ "error": "only2027은 true 또는 false여야 합니다." }),
                     );
-                    return;
                 }
             };
 
@@ -493,7 +549,7 @@ fn handle_request_with_policy(
                 .iter()
                 .any(|k| params.contains_key(*k))
             {
-                service::SearchOpts::parse(&params).and_then(|opts| {
+                service::SearchOpts::parse(params).and_then(|opts| {
                     backend.search_with_opts(
                         address,
                         sigungu_code,
@@ -506,57 +562,31 @@ fn handle_request_with_policy(
             } else {
                 backend.search(address, sigungu_code, limit, &filters, only_2027)
             };
-            respond_result(request, result);
+            build_result_response(result)
         }
-        _ => respond_json(request, 404, &json!({ "error": "Not found" })),
+        _ => build_json_response(404, &json!({ "error": "Not found" })),
     }
 }
 
-fn respond_result<T: serde::Serialize>(request: Request, result: Result<T, SearchError>) {
+fn build_result_response<T: serde::Serialize>(
+    result: Result<T, SearchError>,
+) -> Response<Cursor<Vec<u8>>> {
     match result {
-        Ok(resp) => respond_json(request, 200, &resp),
-        Err(SearchError::BadRequest(msg)) => respond_json(request, 400, &json!({ "error": msg })),
-        Err(SearchError::Upstream(msg)) => respond_json(
-            request,
-            502,
-            &json!({ "error": public_upstream_error(&msg) }),
-        ),
+        Ok(resp) => build_json_response(200, &resp),
+        Err(SearchError::BadRequest(msg)) => build_json_response(400, &json!({ "error": msg })),
+        Err(SearchError::Upstream(msg)) => {
+            build_json_response(502, &json!({ "error": public_upstream_error(&msg) }))
+        }
     }
 }
 
-pub(crate) fn parse_request_params(
+fn parse_request_params(
     request: &mut Request,
     query_str: &str,
+    post_json: Option<bool>,
 ) -> Result<HashMap<String, String>, String> {
     let mut params = parse_query(query_str);
-    if request.method() == &Method::Post {
-        let mut content_types = request
-            .headers()
-            .iter()
-            .filter(|h| h.field.equiv("Content-Type"))
-            .map(|h| h.value.as_str().split(';').next().unwrap_or("").trim());
-        let Some(media_type) = content_types.next() else {
-            return Err("Content-Type 헤더가 필요합니다.".into());
-        };
-        if content_types.next().is_some() {
-            return Err("단일 Content-Type 헤더가 필요합니다.".into());
-        }
-        let json = if media_type.eq_ignore_ascii_case("application/json") {
-            true
-        } else if media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
-            false
-        } else {
-            return Err(
-                "Content-Type은 application/json 또는 application/x-www-form-urlencoded여야 합니다."
-                    .into(),
-            );
-        };
-        if request
-            .body_length()
-            .is_some_and(|len| len > MAX_POST_BODY_BYTES)
-        {
-            return Err("요청 본문이 너무 큽니다.".into());
-        }
+    if let Some(json) = post_json {
         params.extend(post_params(request.as_reader(), json)?);
     }
     for key in ["address", "instAddress"] {
@@ -679,6 +709,7 @@ fn build_static_response(embedded: &'static [u8], content_type: &str) -> Respons
 
 fn build_favicon_response() -> Response<Empty> {
     let mut resp = Response::empty(204);
+    add_header(&mut resp, "Cache-Control", "no-cache");
     apply_common_headers(&mut resp);
     resp
 }
@@ -940,6 +971,10 @@ mod tests {
 
         let fav = build_favicon_response();
         assert_eq!(fav.status_code(), StatusCode(204));
+        assert_eq!(
+            header_value(fav.headers(), "Cache-Control"),
+            Some("no-cache")
+        );
         assert_eq!(
             header_value(fav.headers(), "X-Content-Type-Options"),
             Some("nosniff")
@@ -1351,6 +1386,220 @@ mod tests {
             assert!(resp.contains("유효한 sigungu 코드가 필요합니다."), "{resp}");
             assert!(resp.contains("Cache-Control: no-store"), "{resp}");
         }
+
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn hardening_guards_duplicate_fetch_site_allow_header_strict_digits_and_permit_priority() {
+        assert!(!validate_api_origin_policy(
+            &[
+                hdr("Sec-Fetch-Site", "same-origin"),
+                hdr("Sec-Fetch-Site", "same-origin"),
+            ],
+            "127.0.0.1:8770",
+            false
+        ));
+        assert!(!validate_api_origin_policy(
+            &[
+                hdr("Sec-Fetch-Site", "same-origin"),
+                hdr("Sec-Fetch-Site", "none"),
+            ],
+            "127.0.0.1:8770",
+            true
+        ));
+
+        let server = Server::http(loopback_bind_addr(0)).unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let worker = thread::spawn(move || {
+            let backend = Backend::new(KakaoKey::from_option(None));
+            let active_api = AtomicUsize::new(0);
+            for i in 0..10 {
+                let req = server.recv().unwrap();
+                if i >= 8 {
+                    active_api.store(MAX_CONCURRENT_API_REQUESTS, Ordering::Relaxed);
+                }
+                handle_request_with_policy(req, &backend, port, &active_api, false);
+            }
+        });
+
+        let send = |raw: String| -> String {
+            let mut stream = TcpStream::connect(loopback_bind_addr(port)).unwrap();
+            stream.write_all(raw.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // 0: Duplicate Sec-Fetch-Site rejected with 403
+        let dup_site = send(format!(
+            "GET /api/sigungus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(dup_site.starts_with("HTTP/1.1 403 "), "{dup_site}");
+
+        // 1: /api/search rejects sigungu=0
+        let search_zero = send(format!(
+            "GET /api/search?address=x&sigungu=0 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(search_zero.starts_with("HTTP/1.1 400 "), "{search_zero}");
+        assert!(search_zero.contains("유효한 sigungu 코드가 필요합니다."));
+
+        // 2: /api/search rejects leading '+' sigungu
+        let search_plus = send(format!(
+            "GET /api/search?address=x&sigungu=%2B11680 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(search_plus.starts_with("HTTP/1.1 400 "), "{search_plus}");
+        assert!(search_plus.contains("유효한 sigungu 코드가 필요합니다."));
+
+        // 3: /api/service-fields rejects leading '+' codes
+        let fields_plus = send(format!(
+            "GET /api/service-fields?codes=%2B12345 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(fields_plus.starts_with("HTTP/1.1 400 "), "{fields_plus}");
+
+        // 4: 405 on POST-enabled route includes Allow: GET, POST
+        let method_post_route = send(format!(
+            "DELETE /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            method_post_route.starts_with("HTTP/1.1 405 "),
+            "{method_post_route}"
+        );
+        assert!(
+            method_post_route.contains("Allow: GET, POST\r\n"),
+            "{method_post_route}"
+        );
+        assert!(method_post_route.contains("X-Content-Type-Options: nosniff\r\n"));
+
+        // 5: 405 on GET-only route includes Allow: GET
+        let method_get_route = send(format!(
+            "POST /api/sigungus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            method_get_route.starts_with("HTTP/1.1 405 "),
+            "{method_get_route}"
+        );
+        assert!(
+            method_get_route.contains("Allow: GET\r\n"),
+            "{method_get_route}"
+        );
+
+        // 6: /favicon.ico includes Cache-Control: no-cache
+        let favicon = send(format!(
+            "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(favicon.starts_with("HTTP/1.1 204 "), "{favicon}");
+        assert!(favicon.contains("Cache-Control: no-cache\r\n"), "{favicon}");
+
+        // 7: static route `/` ignores ?address=<300 bytes>
+        let long_addr = "a".repeat(300);
+        let static_with_addr = send(format!(
+            "GET /?address={long_addr} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            static_with_addr.starts_with("HTTP/1.1 200 "),
+            "{static_with_addr}"
+        );
+
+        // 8: oversized POST Content-Length rejected with 400 even when active_api == MAX_CONCURRENT_API_REQUESTS
+        let mut oversized = TcpStream::connect(loopback_bind_addr(port)).unwrap();
+        oversized
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        oversized
+            .write_all(
+                format!(
+                    "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 40000\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut oversized_resp = String::new();
+        let mut buf = [0u8; 1024];
+        while !oversized_resp.contains("요청 본문이 너무 큽니다.") {
+            let n = oversized.read(&mut buf).unwrap();
+            assert!(
+                n > 0,
+                "unexpected EOF before 400 response: {oversized_resp}"
+            );
+            oversized_resp.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        assert!(
+            oversized_resp.starts_with("HTTP/1.1 400 "),
+            "{oversized_resp}"
+        );
+        drop(oversized);
+
+        // 9: valid POST still gets 503 when active_api is at capacity
+        let busy_post = send(format!(
+            "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ));
+        assert!(busy_post.starts_with("HTTP/1.1 503 "), "{busy_post}");
+
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn non_origin_form_target_and_bare_api_origin_enforcement() {
+        let server = Server::http(loopback_bind_addr(0)).unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let worker = thread::spawn(move || {
+            let backend = Backend::new(KakaoKey::from_option(None));
+            let active_api = AtomicUsize::new(0);
+            for _ in 0..6 {
+                let req = server.recv().unwrap();
+                handle_request_with_policy(req, &backend, port, &active_api, false);
+            }
+        });
+
+        let send = |raw: String| -> String {
+            let mut stream = TcpStream::connect(loopback_bind_addr(port)).unwrap();
+            stream.write_all(raw.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        for target in ["http://evil.example/api/sigungus", "*"] {
+            let resp = send(format!(
+                "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ));
+            assert!(resp.starts_with("HTTP/1.1 403 "), "{target}: {resp}");
+            assert!(
+                resp.contains(r#"{"error":"Forbidden"}"#),
+                "{target}: {resp}"
+            );
+        }
+
+        let bare_bad_origin = send(format!(
+            "GET /api HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            bare_bad_origin.starts_with("HTTP/1.1 403 "),
+            "{bare_bad_origin}"
+        );
+        assert!(bare_bad_origin.contains(r#"{"error":"Forbidden"}"#));
+
+        let bare_cross_site = send(format!(
+            "GET /api HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            bare_cross_site.starts_with("HTTP/1.1 403 "),
+            "{bare_cross_site}"
+        );
+
+        let bare_query_bad_origin = send(format!(
+            "GET /api?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            bare_query_bad_origin.starts_with("HTTP/1.1 403 "),
+            "{bare_query_bad_origin}"
+        );
+
+        let bare_valid = send(format!(
+            "GET /api HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(bare_valid.starts_with("HTTP/1.1 404 "), "{bare_valid}");
 
         worker.join().unwrap();
     }

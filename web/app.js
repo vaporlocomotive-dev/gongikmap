@@ -26,10 +26,15 @@
   var resultsBody = document.getElementById("results-body");
   var emptyState = document.getElementById("empty-state");
 
-  const calendar = window.competition.calendarControls("commute", refresh);
+  const calendar = window.competition.calendarControls("commute", () => {
+    if (addressInput.value.trim()) refresh();
+  });
   const {requestJson} = window.gongikApi;
   const dateInput = document.getElementById("commute-start-date");
   const commutePanel = document.getElementById("commute-panel");
+  addressInput.addEventListener("input", function () {
+    addressInput.removeAttribute("aria-invalid");
+  });
   let pendingPublicState;
   let lastSearch;
   let lastSearchSigungu = "";
@@ -62,6 +67,7 @@
   }
   function applyPublicState(state) {
     if (!allSigungus.length) { pendingPublicState = state; return; }
+    pendingPublicState = null;
     const district = allSigungus.find(i => String(i.code) === String(state.sigungu));
     const targetRegion = district?.region || state.region;
     if (targetRegion && [...regionSelect.options].some(o => o.value === targetRegion)) {
@@ -69,8 +75,8 @@
       populateSigungusForRegion(regionSelect.value, state.sigungu);
     }
     if (["10","20","30"].includes(String(state.limit))) limitSelect.value = String(state.limit);
-    if ("only2027" in state) only2027Input.checked = ![false, "false", "0", 0].includes(state.only2027);
-    if ("startDate" in state) dateInput.value = state.startDate || "";
+    if (Object.hasOwn(state, "only2027")) only2027Input.checked = ![false, "false", "0", 0].includes(state.only2027);
+    if (Object.hasOwn(state, "startDate")) dateInput.value = state.startDate || "";
     calendar.apply(state);
     syncFilterUI();
   }
@@ -154,6 +160,23 @@
     });
   }
 
+  function clearDisplayedResults() {
+    lastSearch = null;
+    lastSearchSigungu = "";
+    lastSearchAddress = "";
+    lastSearchSignature = "";
+    for (const section of [summarySection, resultsSection, odsayBanner, emptyState]) {
+      section.classList.add("hidden");
+    }
+    document.getElementById("unlocated-section").hidden = true;
+  }
+
+  function reasonLabel(code) {
+    return code && window.gongikZoneMap?.reasons && Object.hasOwn(window.gongikZoneMap.reasons, code)
+      ? window.gongikZoneMap.reasons[code]
+      : "조회 불가";
+  }
+
   function showError(message) {
     errorBanner.textContent = message;
     errorBanner.classList.remove("hidden");
@@ -167,6 +190,9 @@
   function setLoading(isLoading) {
     searchBtn.disabled = sigunguSelect.disabled;
     searchBtn.textContent = isLoading ? "검색 중..." : "검색";
+    if (commutePanel) {
+      commutePanel.setAttribute("aria-busy", String(Boolean(isLoading)));
+    }
     var loadingText = document.getElementById("loading-text");
     if (loadingText) {
       loadingText.textContent = isLoading ? "기관 좌표를 확인하고 경로를 조회하는 중입니다..." : "";
@@ -219,11 +245,13 @@
 
   function renderQuota2027Cell(item, quota2027Known) {
     var td = makeCell("2027 티오", "num");
+    var stack = document.createElement("div");
+    stack.className = "cell-stack";
     if (typeof item.quota2027 === "number" && item.quota2027 > 0) {
       var badge = document.createElement("span");
       badge.className = "quota-badge";
       badge.textContent = item.quota2027 + "명";
-      td.appendChild(badge);
+      stack.appendChild(badge);
 
       if (Array.isArray(item.slots2027) && item.slots2027.length > 0) {
         var shortLabels = item.slots2027.map(function (s) {
@@ -241,7 +269,7 @@
         var sub = document.createElement("span");
         sub.className = "sub-detail";
         sub.textContent = text;
-        td.appendChild(sub);
+        stack.appendChild(sub);
 
         const labels = item.slots2027.map(slot => slot.startDate + " · " + slot.vacancy + "명 · " + (slot.budae || "부대 미기재"));
         if (labels.length > 2) {
@@ -263,7 +291,7 @@
             toggle.setAttribute("aria-expanded", String(!list.hidden));
             toggle.textContent = list.hidden ? "전체 소집일 보기" : "소집일 접기";
           };
-          td.append(toggle, list);
+          stack.append(toggle, list);
         } else {
           sub.textContent = labels.join(" / ");
         }
@@ -272,44 +300,50 @@
       var none = document.createElement("span");
       none.className = "muted";
       none.textContent = quota2027Known === false ? "조회 불가" : "없음";
-      td.appendChild(none);
+      stack.appendChild(none);
     }
+    td.appendChild(stack);
     return td;
   }
 
   function renderCarCell(item) {
     var td = makeCell("자동차", "num");
+    var stack = document.createElement("div");
+    stack.className = "cell-stack";
     if (item.car && typeof item.car.minutes === "number") {
       var main = document.createElement("span");
       main.textContent = formatMinutes(item.car.minutes);
-      td.appendChild(main);
+      stack.appendChild(main);
 
       if (typeof item.car.km === "number") {
         var sub = document.createElement("span");
         sub.className = "sub-detail";
         sub.textContent = item.car.km.toFixed(1) + " km";
-        td.appendChild(sub);
+        stack.appendChild(sub);
       }
     } else {
       var na = document.createElement("span");
       na.className = "muted";
-      na.textContent = window.gongikZoneMap.reasons[item.carReason] || "조회 불가";
+      na.textContent = reasonLabel(item.carReason);
       if (item.carReason) {
         na.title = item.carReason;
       }
-      td.appendChild(na);
+      stack.appendChild(na);
     }
+    td.appendChild(stack);
     return td;
   }
 
   function renderTransitCell(item, globalTransitReason) {
     var td = makeCell("대중교통", "num");
+    var stack = document.createElement("div");
+    stack.className = "cell-stack";
     var reason = item.transitReason || globalTransitReason;
 
     if (item.transit && typeof item.transit.minutes === "number") {
       var main = document.createElement("span");
       main.textContent = formatMinutes(item.transit.minutes);
-      td.appendChild(main);
+      stack.appendChild(main);
 
       var parts = [];
       switch (item.transit.mode) {
@@ -328,28 +362,30 @@
         var sub = document.createElement("span");
         sub.className = "sub-detail";
         sub.textContent = parts.join(" · ");
-        td.appendChild(sub);
+        stack.appendChild(sub);
       }
     } else if (reason === "transit_key_missing" || reason === "odsay_key_missing") {
       var pill = document.createElement("span");
       pill.className = "key-pill";
       pill.textContent = "키 필요";
-      td.appendChild(pill);
+      stack.appendChild(pill);
     } else {
       var na = document.createElement("span");
       na.className = "muted";
-      na.textContent = window.gongikZoneMap.reasons[reason] || "조회 불가";
+      na.textContent = reasonLabel(reason);
       if (reason) {
         na.title = reason;
       }
-      td.appendChild(na);
+      stack.appendChild(na);
     }
+    td.appendChild(stack);
     return td;
   }
 
-  function renderResults(data) {
+  function renderResults(data, searchedOrigin) {
     lastSearch = data;
     lastSearchSigungu = sigunguSelect.value;
+    const originAddress = searchedOrigin || lastSearchAddress;
     const sigunguCode = Number(sigunguSelect.value);
     const bookmark = item => window.gongikPortfolio.bookmarkButton({...item, sigunguCode});
     resultsBody.replaceChildren();
@@ -500,14 +536,19 @@
 
       // 직선거리
       var distTd = makeCell("직선거리", "num");
-      distTd.textContent = item.isHqAddress ? "본청 약 " + (item.distanceM / 1000).toFixed(2) + " km" : formatDistance(item.distanceM);
+      var distStack = document.createElement("div");
+      distStack.className = "cell-stack";
+      var distText = document.createElement("span");
+      distText.textContent = item.isHqAddress ? "본청 약 " + (item.distanceM / 1000).toFixed(2) + " km" : formatDistance(item.distanceM);
       const route = document.createElement("button");
       route.type = "button";
       route.className = "secondary-action";
+      route.setAttribute("aria-haspopup", "dialog");
       route.textContent = "경로·지도";
-      route.onclick = () => window.gongikZoneMap.openRouteDetail({address: addressInput.value.trim(), sigungu: Number(sigunguSelect.value),
+      route.onclick = () => window.gongikZoneMap.openRouteDetail({address: originAddress, sigungu: sigunguCode,
         code: item.institutionCode || undefined, name: item.name || item.insName, instAddress: item.address, workplaceNote: item.workplaceNote});
-      distTd.append(route);
+      distStack.append(distText, route);
+      distTd.appendChild(distStack);
       tr.appendChild(distTd);
 
       // 자동차
@@ -565,13 +606,9 @@
     searchSequence++;
     searchController?.abort();
     searchController = null;
-    lastSearch = null;
-    lastSearchSigungu = "";
-    lastSearchSignature = "";
     setLoading(false);
     calendar.render([], []);
-    for (const section of [summarySection, resultsSection, odsayBanner, emptyState]) section.classList.add("hidden");
-    document.getElementById("unlocated-section").hidden = true;
+    clearDisplayedResults();
     clearError();
   });
 
@@ -672,11 +709,15 @@
     var sigungu = sigunguSelect.value;
 
     if (!address) {
+      clearDisplayedResults();
+      addressInput.setAttribute("aria-invalid", "true");
       showError("내 주소를 입력해 주세요.");
       addressInput.focus();
       return;
     }
+    addressInput.removeAttribute("aria-invalid");
     if (!sigungu) {
+      clearDisplayedResults();
       showError("시·군·구를 선택해 주세요.");
       sigunguSelect.focus();
       return;
@@ -692,10 +733,11 @@
       .then(function (data) {
         if (sequence !== searchSequence) return;
         lastSearchAddress = address;
-        renderResults(data);
+        renderResults(data, address);
       })
       .catch(function (err) {
         if (sequence !== searchSequence || (err && err.name === "AbortError")) return;
+        clearDisplayedResults();
         showError((err && err.message) || "검색 중 오류가 발생했습니다.");
       })
       .finally(function () {
