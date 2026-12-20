@@ -73,7 +73,7 @@
           <button id="search-btn" type="submit">검색</button>
         </div>
 
-        <small id="privacy-hint" class="hint">가까운 역 주소도 사용할 수 있습니다. 카카오 키가 없으면 입력한 주소와 자동차 출발·도착 좌표가 k-skill-proxy.nomadamas.org로 전송됩니다. 키가 있으면 카카오 공식 API로 전송됩니다.</small>
+        <small id="privacy-hint" class="hint">가까운 역 주소도 사용할 수 있습니다. 입력한 주소와 경로 좌표는 카카오 REST 키가 설정된 경우에만 카카오 공식 API로 전송되며, 키가 없으면 외부 프록시로 전송하지 않고 주소·경로 조회를 중단합니다.</small>
 
         <div class="competition-only competition-params">
           <div class="field">
@@ -142,8 +142,8 @@
     <div id="error-banner" class="banner banner-error hidden" role="alert"></div>
 
     <div id="odsay-banner" class="banner banner-info hidden" role="status">
-      <strong>대중교통 API 키 필요:</strong>
-      현재 Kakao REST API 키가 설정되어 있지 않아 대중교통 열이 <code>키 필요</code>로 표시됩니다.
+      <strong>Kakao REST API 키 필요:</strong>
+      현재 Kakao REST API 키가 설정되어 있지 않아 주소·자동차·대중교통 경로를 조회할 수 없습니다.
       환경변수 <code>KAKAO_REST_KEY</code> 또는 <code>~/.config/gongikmap/secrets.env</code>에 키를 추가한 뒤 서버를 재시작해 주세요.
     </div>
 

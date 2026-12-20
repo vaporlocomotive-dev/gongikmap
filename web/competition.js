@@ -2,6 +2,9 @@
   "use strict";
 
   async function requestJson(path, {signal, body} = {}) {
+    if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//") || path.includes("\\") || /[\u0000-\u001f\u007f]/.test(path)) {
+      throw new Error("허용되지 않은 API 경로입니다.");
+    }
     const options = {signal, cache: "no-store", redirect: "manual"};
     if (body !== undefined) {
       options.method = "POST";
@@ -36,9 +39,32 @@
     return data;
   }
 
-  const MAX_PASTE_CHARS = 512 * 1024;
+  const MAX_PASTE_BYTES = 512 * 1024;
   const MAX_PASTE_ROWS = 5000;
   const MAX_PASTE_COLS = 64;
+  const MAX_PASTE_ITEMS = 5000;
+  const MAX_HTML_TABLE_ROWS = MAX_PASTE_ROWS;
+  const MAX_HTML_TABLE_COLS = MAX_PASTE_COLS;
+  const MAX_DATE_CELL_CHARS = 40;
+  const MAX_COUNT_CELL_CHARS = 32;
+  const MAX_HEADER_CELL_CHARS = 128;
+
+  function utf8ByteLength(text) {
+    if (typeof TextEncoder !== "undefined") {
+      return new TextEncoder().encode(text).length;
+    }
+    let bytes = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code <= 0x7f) bytes += 1;
+      else if (code <= 0x7ff) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        bytes += 4;
+        i++;
+      } else bytes += 3;
+    }
+    return bytes;
+  }
 
   function decodeHtmlEntities(text) {
     return text.replace(/&(#[0-9]+|#x[0-9a-fA-F]+|nbsp|amp|lt|gt|quot|apos);/gi, (full, entity) => {
@@ -225,29 +251,62 @@
     return rows;
   }
 
-  function splitPlainTableRows(text) {
-    const lines = text.split(/\r\n|\r|\n/).filter((l) => l.trim() !== "");
-    if (lines.some((l) => l.includes("\t"))) {
-      if (lines.length > MAX_PASTE_ROWS) {
-        throw new Error(`붙여넣은 표의 행 수가 너무 많습니다 (최대 ${MAX_PASTE_ROWS}행).`);
+  function hasNonBlankTabLine(text) {
+    let idx = text.indexOf("\t");
+    while (idx !== -1) {
+      let lineStart = idx;
+      while (lineStart > 0 && text.charCodeAt(lineStart - 1) !== 10 && text.charCodeAt(lineStart - 1) !== 13) {
+        lineStart--;
       }
-      return lines.map((line) => {
-        const parts = line.split("\t", MAX_PASTE_COLS + 1);
-        if (parts.length > MAX_PASTE_COLS) {
-          throw new Error(`붙여넣은 표의 열 수가 너무 많습니다 (최대 ${MAX_PASTE_COLS}열).`);
-        }
-        return parts.map((cell) => {
-          const t = cell.trim();
-          return t.length >= 2 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/""/g, '"').trim() : t;
-        });
-      });
+      let lineEnd = idx + 1;
+      while (lineEnd < text.length && text.charCodeAt(lineEnd) !== 10 && text.charCodeAt(lineEnd) !== 13) {
+        lineEnd++;
+      }
+      if (text.slice(lineStart, lineEnd).trim() !== "") return true;
+      idx = text.indexOf("\t", lineEnd);
     }
-    return parseCsvRows(text);
+    return false;
+  }
+
+  function splitPlainTableRows(text) {
+    if (!hasNonBlankTabLine(text)) {
+      return parseCsvRows(text);
+    }
+    const lines = [];
+    let start = 0;
+    const len = text.length;
+    while (start <= len) {
+      let end = start;
+      while (end < len) {
+        const code = text.charCodeAt(end);
+        if (code === 10 || code === 13) break;
+        end++;
+      }
+      const line = text.slice(start, end);
+      if (line.trim() !== "") {
+        if (lines.length >= MAX_PASTE_ROWS) {
+          throw new Error(`붙여넣은 표의 행 수가 너무 많습니다 (최대 ${MAX_PASTE_ROWS}행).`);
+        }
+        lines.push(line);
+      }
+      if (end >= len) break;
+      start = end + (text.charCodeAt(end) === 13 && text.charCodeAt(end + 1) === 10 ? 2 : 1);
+    }
+    return lines.map((line) => {
+      const parts = line.split("\t", MAX_PASTE_COLS + 1);
+      if (parts.length > MAX_PASTE_COLS) {
+        throw new Error(`붙여넣은 표의 열 수가 너무 많습니다 (최대 ${MAX_PASTE_COLS}열).`);
+      }
+      return parts.map((cell) => {
+        const t = cell.trim();
+        return t.length >= 2 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/""/g, '"').trim() : t;
+      });
+    });
   }
 
   function normalizeDateCell(cell) {
     const trimmed = String(cell ?? "").trim();
-    if (!trimmed || trimmed.length > 40) return null;
+    if (!trimmed || trimmed.length > MAX_DATE_CELL_CHARS) return null;
     const t = trimmed
       .replace(/(?:\([월화수목금토일](?:요일)?\)|\[[월화수목금토일](?:요일)?\]|[월화수목금토일]요일)$/u, "")
       .trim();
@@ -270,7 +329,7 @@
 
   function parseStrictCount(cell) {
     const t = String(cell ?? "").trim();
-    if (!t || /[:%.]/.test(t)) return null;
+    if (!t || t.length > MAX_COUNT_CELL_CHARS || /[:%.]/.test(t)) return null;
     const match = /^([0-9]{1,3}(?:,[0-9]{3})*|[0-9]+)\s*(?:명|건)?$/.exec(t);
     if (!match) return null;
     const n = Number(match[1].replace(/,/g, ""));
@@ -289,8 +348,10 @@
   }
 
   function normalizeHeaderText(cell) {
-    return String(cell ?? "")
-      .replace(/\((?:명|건|회|계|합계|단위[^()]*)\)/g, "")
+    const raw = String(cell ?? "").trim();
+    if (!raw || raw.length > MAX_HEADER_CELL_CHARS) return "";
+    return raw
+      .replace(/\((?:명|건|회|계|합계|단위[^()]{0,32})\)/g, "")
       .replace(/[\s_()[\]·\-:/]/g, "")
       .toLowerCase();
   }
@@ -329,14 +390,14 @@
       let key = matchHeaderColumn(cell);
       if (
         (key === "first3" || key === "first2" || key === "first1" || key === "first0") &&
-        key in map
+        Object.hasOwn(map, key)
       ) {
         const alt = "second" + key.slice(5);
-        if (!(alt in map)) key = alt;
+        if (!Object.hasOwn(map, alt)) key = alt;
       }
-      if (key && !(key in map)) map[key] = idx;
+      if (key && !Object.hasOwn(map, key)) map[key] = idx;
     });
-    if (!("first3" in map) && !("first2" in map) && !("first1" in map) && !("first0" in map)) {
+    if (!Object.hasOwn(map, "first3") && !Object.hasOwn(map, "first2") && !Object.hasOwn(map, "first1") && !Object.hasOwn(map, "first0")) {
       const norms = cells.map(normalizeHeaderText);
       let assignedFirst = false;
       for (let i = 0; i + 3 < norms.length; i++) {
@@ -344,7 +405,7 @@
           if (!assignedFirst) {
             map.first3 = i; map.first2 = i + 1; map.first1 = i + 2; map.first0 = i + 3;
             assignedFirst = true;
-          } else if (!("second3" in map)) {
+          } else if (!Object.hasOwn(map, "second3")) {
             map.second3 = i; map.second2 = i + 1; map.second1 = i + 2; map.second0 = i + 3;
           }
           i += 3;
@@ -372,14 +433,14 @@
       const cells = rows[r];
       if (r + 1 < rows.length && hasSubheaderRow(cells, rows[r + 1])) {
         const mergedMap = mapHeaderColumns(mergeGroupHeaderRow(cells, rows[r + 1]));
-        const coreCount = ["insName", "startDate", "vacancy", "firstChoiceApplicants"].filter((k) => k in mergedMap).length;
-        if (coreCount >= 2 && ("insName" in mergedMap || "startDate" in mergedMap)) {
+        const coreCount = ["insName", "startDate", "vacancy", "firstChoiceApplicants"].filter((k) => Object.hasOwn(mergedMap, k)).length;
+        if (coreCount >= 2 && (Object.hasOwn(mergedMap, "insName") || Object.hasOwn(mergedMap, "startDate"))) {
           return { rowIndex: r + 1, map: mergedMap };
         }
       }
       const map = mapHeaderColumns(cells);
-      const coreCount = ["insName", "startDate", "vacancy", "firstChoiceApplicants"].filter((k) => k in map).length;
-      if (coreCount >= 2 && ("insName" in map || "startDate" in map)) {
+      const coreCount = ["insName", "startDate", "vacancy", "firstChoiceApplicants"].filter((k) => Object.hasOwn(map, k)).length;
+      if (coreCount >= 2 && (Object.hasOwn(map, "insName") || Object.hasOwn(map, "startDate"))) {
         return { rowIndex: r, map };
       }
     }
@@ -409,7 +470,7 @@
 
   function parsePastedCompetition(rawText) {
     const text = typeof rawText === "string" ? rawText : String(rawText ?? "");
-    if (text.length > MAX_PASTE_CHARS) {
+    if (text.length > MAX_PASTE_BYTES || utf8ByteLength(text) > MAX_PASTE_BYTES) {
       throw new Error("붙여넣은 내용이 너무 큽니다 (최대 512KB).");
     }
     const trimmed = text.trim();
@@ -421,11 +482,12 @@
     const header = detectHeaderRow(rawRows);
     const dataRows = header ? rawRows.slice(header.rowIndex + 1) : rawRows;
     const map = header?.map || null;
-    const hasFirstStacks = Boolean(map && "first3" in map && "first2" in map && "first1" in map && "first0" in map);
-    const hasSecondStacks = Boolean(map && "second3" in map && "second2" in map && "second1" in map && "second0" in map);
+    const hasFirstStacks = Boolean(map && Object.hasOwn(map, "first3") && Object.hasOwn(map, "first2") && Object.hasOwn(map, "first1") && Object.hasOwn(map, "first0"));
+    const hasSecondStacks = Boolean(map && Object.hasOwn(map, "second3") && Object.hasOwn(map, "second2") && Object.hasOwn(map, "second1") && Object.hasOwn(map, "second0"));
 
     const items = [];
     for (const cells of dataRows) {
+      if (items.length >= MAX_PASTE_ITEMS) break;
       if (!cells.some(Boolean)) continue;
       let insName = "";
       let startDate = null;
@@ -443,11 +505,11 @@
       let address = "";
 
       if (map) {
-        if ("insName" in map) insName = (cells[map.insName] || "").trim();
-        if ("startDate" in map) startDate = normalizeDateCell(cells[map.startDate]);
-        if ("vacancy" in map) vacancy = parseStrictCount(cells[map.vacancy]);
-        if ("firstChoiceApplicants" in map) firstChoice = parseZeroableCount(cells[map.firstChoiceApplicants]);
-        if ("secondChoiceApplicants" in map) secondChoice = parseMappedCount(cells[map.secondChoiceApplicants]);
+        if (Object.hasOwn(map, "insName")) insName = (cells[map.insName] || "").trim();
+        if (Object.hasOwn(map, "startDate")) startDate = normalizeDateCell(cells[map.startDate]);
+        if (Object.hasOwn(map, "vacancy")) vacancy = parseStrictCount(cells[map.vacancy]);
+        if (Object.hasOwn(map, "firstChoiceApplicants")) firstChoice = parseZeroableCount(cells[map.firstChoiceApplicants]);
+        if (Object.hasOwn(map, "secondChoiceApplicants")) secondChoice = parseMappedCount(cells[map.secondChoiceApplicants]);
         if (hasFirstStacks) {
           first3 = parseMappedCount(cells[map.first3]);
           first2 = parseMappedCount(cells[map.first2]);
@@ -460,27 +522,27 @@
           second2 = parseMappedCount(cells[map.second2]);
           second1 = parseMappedCount(cells[map.second1]);
           second0 = parseMappedCount(cells[map.second0]);
-          if (!("secondChoiceApplicants" in map)) secondChoice = second3 + second2 + second1 + second0;
+          if (!Object.hasOwn(map, "secondChoiceApplicants")) secondChoice = second3 + second2 + second1 + second0;
         }
-        if ("jeonGongApplicants" in map) jeonGong = parseMappedCount(cells[map.jeonGongApplicants]);
-        if ("institutionCode" in map) {
+        if (Object.hasOwn(map, "jeonGongApplicants")) jeonGong = parseMappedCount(cells[map.jeonGongApplicants]);
+        if (Object.hasOwn(map, "institutionCode")) {
           const codeNum = parseStrictCount(cells[map.institutionCode]);
           if (codeNum && codeNum > 0) institutionCode = codeNum;
         }
-        if ("insType" in map) insType = (cells[map.insType] || "").trim();
-        if ("serviceField" in map) {
+        if (Object.hasOwn(map, "insType")) insType = (cells[map.insType] || "").trim();
+        if (Object.hasOwn(map, "serviceField")) {
           const sf = (cells[map.serviceField] || "").trim();
           if (sf && sf !== "-") serviceFields = sf.split(/[,/·]/).map((s) => s.trim()).filter(Boolean);
         }
-        if ("budae" in map) {
+        if (Object.hasOwn(map, "budae")) {
           const b = (cells[map.budae] || "").trim();
           budae = b === "-" ? "" : b;
         }
-        if ("seonBokMuYn" in map) {
+        if (Object.hasOwn(map, "seonBokMuYn")) {
           const s = (cells[map.seonBokMuYn] || "").trim().toUpperCase();
           if (s === "Y" || s === "선복무") seonBokMuYn = "Y";
         }
-        if ("address" in map) address = (cells[map.address] || "").trim();
+        if (Object.hasOwn(map, "address")) address = (cells[map.address] || "").trim();
       } else {
         const dateIdx = cells.findIndex((c) => normalizeDateCell(c) !== null);
         if (dateIdx < 0) continue;
@@ -664,9 +726,10 @@
     return {
       values: () => ({ month, budae: budae.value, serviceField: field.value }),
       apply(state) {
-        if ("month" in state) month = /^(?:[1-9]|1[0-2])$/.test(state.month) ? String(state.month) : "";
-        if (["all","nonsan","other","none"].includes(state.budae)) budae.value = state.budae;
-        if ("serviceField" in state) fields(Array.from(field.options, o => o.value), state.serviceField || "");
+        if (!state || typeof state !== "object") return;
+        if (Object.hasOwn(state, "month")) month = /^(?:[1-9]|1[0-2])$/.test(state.month) ? String(state.month) : "";
+        if (Object.hasOwn(state, "budae") && ["all","nonsan","other","none"].includes(state.budae)) budae.value = state.budae;
+        if (Object.hasOwn(state, "serviceField")) fields(Array.from(field.options, o => o.value), state.serviceField || "");
         months();
       },
       render(counts, names) {

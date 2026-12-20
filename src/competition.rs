@@ -5,9 +5,9 @@ use std::ops::RangeInclusive;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::service::{
-    all_fields, clean_geocode_address, date_month, extract_restrictions, haversine_m,
-    is_restricted_by, parallel_map, round_1dp, workplace_note, Backend, ProfileFilter,
-    RawInstitution, SearchError, SearchOpts, YearPlanEntry as YearPlan,
+    all_fields, clean_geocode_address, date_month, extract_restrictions, geocode_origin_error,
+    haversine_m, is_restricted_by, parallel_map, round_1dp, workplace_note, Backend, ProfileFilter,
+    RawInstitution, SearchError, SearchOpts, YearPlanEntry as YearPlan, KAKAO_KEY_MISSING_ERROR,
 };
 
 const MOB_URL: &str = "https://apiv2.gongikmoa.com/gov/mob";
@@ -355,6 +355,9 @@ fn filter_calendar(
 
 pub(crate) fn competition(backend: &Backend, params: &Params) -> Result<Competition, SearchError> {
     let q = Query::parse(params)?;
+    if q.address.is_some() && !backend.has_kakao_key() {
+        return Err(SearchError::ServiceUnavailable(KAKAO_KEY_MISSING_ERROR));
+    }
     let records = fetch_rows(
         backend,
         &format!(
@@ -369,7 +372,7 @@ pub(crate) fn competition(backend: &Backend, params: &Params) -> Result<Competit
     if let Some(address) = q.address.filter(|_| !result.items.is_empty()) {
         let origin = backend
             .geocode_origin(address)
-            .map_err(|e| SearchError::Upstream(format!("기준 주소 조회 실패: {e}")))?
+            .map_err(|e| geocode_origin_error(e, "기준 주소 조회 실패"))?
             .ok_or_else(|| {
                 SearchError::BadRequest(
                     "기준 주소를 찾을 수 없습니다. 도로명 또는 지번 주소를 확인해 주세요.".into(),
@@ -852,7 +855,14 @@ mod tests {
             (2021, 2, Some(0), 2)
         );
         let backend = Backend::new(crate::service::KakaoKey::from_option(None));
-        for query in ["", "code=0", "code=-2", "code=1.5", "code=abc"] {
+        for query in [
+            "",
+            "code=0",
+            "code=-2",
+            "code=%2B123",
+            "code=1.5",
+            "code=abc",
+        ] {
             assert!(matches!(
                 history(&backend, &parse_query(query)),
                 Err(SearchError::BadRequest(_))

@@ -5,10 +5,16 @@ use std::ops::RangeInclusive;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::service::{
-    aggregate_2027_mob, clean_geocode_address, extract_restrictions, haversine_m, is_restricted_by,
-    parallel_map, workplace_note, Backend, CarRoute, GeocodedPoint, MobSlot2027, ProfileFilter,
-    RawInstitution, SearchError, TransitRoute,
+    aggregate_2027_mob, clean_geocode_address, extract_restrictions, geocode_origin_error,
+    haversine_m, is_restricted_by, parallel_map, workplace_note, Backend, CarRoute, GeocodedPoint,
+    MobSlot2027, ProfileFilter, RawInstitution, SearchError, TransitRoute,
+    KAKAO_KEY_MISSING_REASON, TRANSIT_REASON_KEY_MISSING,
 };
+
+const MAX_COMPARE_TARGETS: usize = 20;
+const MAX_TARGETS_RAW_BYTES: usize = 512;
+const MAX_SIGUNGUS_RAW_BYTES: usize = 128;
+const MAX_MONTHS_RAW_BYTES: usize = 64;
 
 type Params = HashMap<String, String>;
 type Result<T> = std::result::Result<T, SearchError>;
@@ -22,21 +28,35 @@ fn invalid(key: &str) -> SearchError {
 }
 
 fn number(key: &str, value: &str, range: RangeInclusive<u32>) -> Result<u32> {
-    if !value.trim().bytes().all(|c| c.is_ascii_digit()) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 10 || !trimmed.bytes().all(|c| c.is_ascii_digit()) {
         return Err(invalid(key));
     }
-    value
-        .trim()
+    trimmed
         .parse()
         .ok()
         .filter(|n| range.contains(n))
         .ok_or_else(|| invalid(key))
 }
 
-fn csv_numbers(key: &str, raw: &str, range: RangeInclusive<u32>) -> Result<Vec<u32>> {
-    raw.split(',')
-        .map(|s| number(key, s, range.clone()))
-        .collect()
+fn csv_numbers(
+    key: &str,
+    raw: &str,
+    range: RangeInclusive<u32>,
+    max_items: usize,
+    max_raw_bytes: usize,
+) -> Result<Vec<u32>> {
+    if raw.len() > max_raw_bytes {
+        return Err(invalid(key));
+    }
+    let mut out = Vec::new();
+    for s in raw.split(',') {
+        if out.len() >= max_items {
+            return Err(invalid(key));
+        }
+        out.push(number(key, s, range.clone())?);
+    }
+    Ok(out)
 }
 
 struct Query {
@@ -52,8 +72,8 @@ impl Query {
     fn parse(p: &Params) -> Result<Self> {
         let opt = |key| p.get(key).map(|s| s.trim()).filter(|s| !s.is_empty());
         let districts = if let Some(raw) = p.get("sigungus") {
-            let values = csv_numbers("sigungus", raw, 1..=u32::MAX)?;
-            if values.len() > 5 || values.iter().collect::<HashSet<_>>().len() != values.len() {
+            let values = csv_numbers("sigungus", raw, 1..=u32::MAX, 5, MAX_SIGUNGUS_RAW_BYTES)?;
+            if values.iter().collect::<HashSet<_>>().len() != values.len() {
                 return Err(invalid("sigungus"));
             }
             values
@@ -69,7 +89,7 @@ impl Query {
             round: number("round", opt("round").unwrap_or("1"), 1..=2)?,
             stack: number("myStack", opt("myStack").unwrap_or("0"), 0..=3)? as usize,
             months: opt("months")
-                .map(|s| csv_numbers("months", s, 1..=12))
+                .map(|s| csv_numbers("months", s, 1..=12, 12, MAX_MONTHS_RAW_BYTES))
                 .transpose()?
                 .unwrap_or_default(),
             max_minutes: opt("maxTransitMin")
@@ -82,27 +102,30 @@ impl Query {
 }
 
 fn targets(p: &Params) -> Result<Vec<Target>> {
+    let raw = p.get("targets").ok_or_else(|| invalid("targets"))?;
+    if raw.len() > MAX_TARGETS_RAW_BYTES {
+        return Err(invalid("targets"));
+    }
     let mut targets = Vec::new();
-    for token in p
-        .get("targets")
-        .ok_or_else(|| invalid("targets"))?
-        .split(',')
-    {
+    for token in raw.split(',') {
         let (district, code) = token
             .trim()
             .split_once(':')
             .ok_or_else(|| invalid("targets"))?;
         let district = number("targets", district, 1..=u32::MAX)?;
-        if !code.trim().bytes().all(|c| c.is_ascii_digit()) {
+        let code_trimmed = code.trim();
+        if code_trimmed.is_empty()
+            || code_trimmed.len() > 20
+            || !code_trimmed.bytes().all(|c| c.is_ascii_digit())
+        {
             return Err(invalid("targets"));
         }
-        let code = code
-            .trim()
+        let code = code_trimmed
             .parse::<u64>()
             .ok()
             .filter(|&c| c > 0)
             .ok_or_else(|| invalid("targets"))?;
-        if targets.len() == 20 {
+        if targets.len() == MAX_COMPARE_TARGETS {
             return Err(invalid("targets"));
         }
         targets.push((district, code));
@@ -219,7 +242,7 @@ fn resolve_optional_origin(
     };
     backend
         .geocode_origin(addr)
-        .map_err(|e| SearchError::Upstream(format!("기준 주소 조회 실패: {e}")))?
+        .map_err(|e| geocode_origin_error(e, "기준 주소 조회 실패"))?
         .map(Some)
         .ok_or_else(|| {
             SearchError::BadRequest(
@@ -820,9 +843,11 @@ fn push_missing_route_reason(c: &mut PortfolioCandidate) {
     if c.inst.commute.car.is_some() && c.inst.commute.transit.is_some() {
         return;
     }
-    if c.inst.commute.car.is_some()
-        && c.inst.commute.transit_reason.as_deref()
-            == Some(crate::service::TRANSIT_REASON_KEY_MISSING)
+    if c.inst.commute.car_reason == Some(KAKAO_KEY_MISSING_REASON) {
+        c.insufficient_evidence_reasons
+            .push("카카오 REST API 키 미설정 (통근 경로 미확인)");
+    } else if c.inst.commute.car.is_some()
+        && c.inst.commute.transit_reason.as_deref() == Some(TRANSIT_REASON_KEY_MISSING)
     {
         c.insufficient_evidence_reasons
             .push("대중교통 키 미설정 (자동차 경로만 확인)");
@@ -1143,6 +1168,7 @@ mod tests {
             ("months", "0"),
             ("months", "1,13"),
             ("months", "2,"),
+            ("months", "1,2,3,4,5,6,7,8,9,10,11,12,1"),
             ("maxTransitMin", "14"),
             ("maxTransitMin", "121"),
             ("filters", "other"),
@@ -1150,13 +1176,14 @@ mod tests {
             let mut params = crate::parse_query("sigungu=1");
             params.insert(key.into(), raw.into());
             let json = serde_json::to_string(&params).unwrap();
-            for input in [params, crate::post_params(json.as_bytes(), true).unwrap()] {
+            for input in [params, crate::post_params(json.as_bytes()).unwrap()] {
                 assert!(
                     matches!(Query::parse(&input), Err(SearchError::BadRequest(_))),
                     "{key}={raw}"
                 );
             }
         }
+        let oversized_targets = format!("1:{}", "0".repeat(MAX_TARGETS_RAW_BYTES));
         for raw in [
             "",
             "1",
@@ -1165,34 +1192,49 @@ mod tests {
             "1:3:4",
             "1:3,",
             &["1:2"; 21].join(","),
+            &oversized_targets,
         ] {
             for p in [
                 crate::parse_query(&format!("targets={raw}")),
-                crate::post_params(
-                    serde_json::json!({"targets":raw}).to_string().as_bytes(),
-                    true,
-                )
-                .unwrap(),
+                crate::post_params(serde_json::json!({"targets":raw}).to_string().as_bytes())
+                    .unwrap(),
             ] {
                 assert!(matches!(targets(&p), Err(SearchError::BadRequest(_))));
             }
         }
         assert!(targets(&Params::new()).is_err());
-        assert!(crate::post_params("{".as_bytes(), true).is_err());
-        assert!(crate::post_params(r#"{"sigungus":{}}"#.as_bytes(), true).is_err());
+        assert!(crate::post_params("{".as_bytes()).is_err());
+        assert!(crate::post_params(r#"{"sigungus":{}}"#.as_bytes()).is_err());
         let q = Query::parse(
-            &crate::post_params("sigungus=1%2C2&months=2%2C12".as_bytes(), false).unwrap(),
+            &crate::post_params(r#"{"sigungus":[1,2],"months":[2,12]}"#.as_bytes()).unwrap(),
         )
         .unwrap();
         assert_eq!(
             (q.districts, q.months, q.round, q.stack),
             (vec![1, 2], vec![2, 12], 1, 0)
         );
+        let q_get = Query::parse(&crate::parse_query("sigungus=1%2C2&months=2%2C12")).unwrap();
+        assert_eq!((q_get.districts, q_get.months), (vec![1, 2], vec![2, 12]));
         assert_eq!(
-            targets(&crate::post_params(r#"{"targets":"1:2,1:3"}"#.as_bytes(), true).unwrap())
-                .unwrap(),
+            targets(&crate::post_params(r#"{"targets":"1:2,1:3"}"#.as_bytes()).unwrap()).unwrap(),
             [(1, 2), (1, 3)]
         );
+    }
+
+    #[test]
+    fn commutes_fail_closed_without_kakao_key() {
+        let backend = Backend::new(crate::service::KakaoKey::from_option(None));
+        let origin = GeocodedPoint {
+            x: 127.0365,
+            y: 37.5006,
+            address: "서울특별시 강남구 역삼동 736".into(),
+        };
+        let routes = commutes(
+            &backend,
+            Some(&origin),
+            ["서울특별시 강남구 삼성로 628"].into_iter(),
+        );
+        assert!(routes.is_empty());
     }
 
     fn candidate(code: u64, records: &[Record], addr: &str) -> PortfolioCandidate {

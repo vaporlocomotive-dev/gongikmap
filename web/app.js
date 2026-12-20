@@ -172,7 +172,7 @@
   }
 
   function reasonLabel(code) {
-    return code && window.gongikZoneMap?.reasons && Object.hasOwn(window.gongikZoneMap.reasons, code)
+    return typeof code === "string" && window.gongikZoneMap?.reasons && Object.hasOwn(window.gongikZoneMap.reasons, code)
       ? window.gongikZoneMap.reasons[code]
       : "조회 불가";
   }
@@ -417,6 +417,7 @@
       data.transitReason === "odsay_key_missing" ||
       items.some(function (it) {
         return (
+          it.carReason === "kakao_key_missing" ||
           it.transitReason === "transit_key_missing" ||
           it.transitReason === "odsay_key_missing"
         );
@@ -516,8 +517,8 @@
 
       // 전화
       var phoneTd = makeCell("전화");
-      var dial = item.phone ? item.phone.replace(/[^0-9+*#-]/g, "") : "";
-      if (item.phone && /[0-9]/.test(dial)) {
+      var dial = typeof item.phone === "string" ? item.phone.replace(/[^0-9+*#-]/g, "") : "";
+      if (typeof item.phone === "string" && /[0-9]/.test(dial) && dial.length <= 32) {
         var link = document.createElement("a");
         link.className = "phone-link";
         link.href = "tel:" + dial;
@@ -526,7 +527,7 @@
       } else {
         var noPhone = document.createElement("span");
         noPhone.className = "muted";
-        noPhone.textContent = item.phone || "-";
+        noPhone.textContent = typeof item.phone === "string" && item.phone ? item.phone : "-";
         phoneTd.appendChild(noPhone);
       }
       tr.appendChild(phoneTd);

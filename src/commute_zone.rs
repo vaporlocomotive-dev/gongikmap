@@ -5,8 +5,9 @@ use serde::Serialize;
 use crate::route_detail::geocode_origin;
 use crate::service::{
     aggregate_2027_mob, clean_geocode_address, extract_restrictions, haversine_m, is_restricted_by,
-    parallel_map, route_result, workplace_note, Backend, BudaeFilter, CarRoute, GeocodedPoint,
-    MobSlot2027, ProfileFilter, RawNextMobSlot, SearchError, TransitRoute, YearPlanEntry,
+    parallel_map, route_result, validate_short_text, workplace_note, Backend, BudaeFilter,
+    CarRoute, GeocodedPoint, MobSlot2027, ProfileFilter, RawNextMobSlot, SearchError, TransitRoute,
+    YearPlanEntry, MAX_SERVICE_FIELD_BYTES,
 };
 
 const ROUTE_BUDGET: usize = 36;
@@ -61,12 +62,11 @@ impl<'a> Query<'a> {
         let mut sigungus = Vec::new();
         let bad_districts =
             || SearchError::BadRequest("서로 다른 시·군·구 코드 1~6개가 필요합니다.".into());
-        for part in params
-            .get("sigungus")
-            .map(|s| s.trim())
-            .unwrap_or("")
-            .split(',')
-        {
+        let raw_sigungus = params.get("sigungus").map(|s| s.trim()).unwrap_or("");
+        if raw_sigungus.len() > 128 {
+            return Err(bad_districts());
+        }
+        for part in raw_sigungus.split(',') {
             let code = parse_u32_digits(part.trim())
                 .filter(|n| *n > 0)
                 .ok_or_else(bad_districts)?;
@@ -117,7 +117,11 @@ impl<'a> Query<'a> {
                 .map_err(SearchError::BadRequest)?,
             month: int("month", 1, 12)?,
             budae,
-            service_field: get("serviceField").unwrap_or(""),
+            service_field: match params.get("serviceField") {
+                Some(raw) => validate_short_text(raw, MAX_SERVICE_FIELD_BYTES, "복무분야")
+                    .map_err(SearchError::BadRequest)?,
+                None => "",
+            },
         })
     }
 }
@@ -576,9 +580,6 @@ pub(crate) fn search(
     let route_checked_count = checked.len();
     let o = [origin.x, origin.y];
     apply_warmed_routes(backend, o, q.mode, &mut checked);
-    if q.mode == Mode::Transit && !backend.has_kakao_key() {
-        apply_warmed_routes(backend, o, Mode::Car, &mut checked);
-    }
     let (mut within, over_cutoff_count) = rank(checked, q.mode, q.max_minutes, &mut unavailable);
     sort_unavailable(&mut unavailable);
     let rest = within.split_off(SECONDARY_BUDGET.min(within.len()));
@@ -592,9 +593,6 @@ pub(crate) fn search(
         i.reason = Some("budget_skipped");
     }
     apply_warmed_routes(backend, o, q.mode, &mut hq);
-    if q.mode == Mode::Transit && !backend.has_kakao_key() {
-        apply_warmed_routes(backend, o, Mode::Car, &mut hq);
-    }
     let mut unlocated = buckets.unlocated;
     let checked_unavailable_len = unavailable
         .iter()
@@ -694,9 +692,11 @@ mod tests {
             "maxMinutes=14",
             "maxMinutes=121",
             "maxMinutes=30.5",
+            "maxMinutes=%2B45",
             "mode=walking",
             "month=0",
             "month=13",
+            "month=%2B3",
             "budae=x",
             "address=%20",
             "filters=other",
@@ -707,13 +707,12 @@ mod tests {
                 "{key_value}"
             );
             let body = serde_json::to_vec(&p).unwrap();
-            let p = crate::post_params(&body[..], true).unwrap();
+            let p = crate::post_params(&body[..]).unwrap();
             assert!(matches!(Query::parse(&p), Err(SearchError::BadRequest(_))));
         }
         assert!(Query::parse(&crate::parse_query("address=a")).is_err());
         let p = crate::post_params(
             br#"{"address":"a","sigungus":"1","maxMinutes":120,"month":12}"#.as_slice(),
-            true,
         )
         .unwrap();
         assert_eq!(Query::parse(&p).unwrap().month, Some(12));
@@ -723,13 +722,13 @@ mod tests {
             json!({"maxMinutes":{"value":15}}),
             json!({"sigungus":[true]}),
         ] {
-            assert!(crate::post_params(v.to_string().as_bytes(), true).is_err());
+            assert!(crate::post_params(v.to_string().as_bytes()).is_err());
         }
         let mut body = b"{}".to_vec();
         body.resize(32 * 1024, b' ');
-        assert!(crate::post_params(&body[..], true).is_ok());
+        assert!(crate::post_params(&body[..]).is_ok());
         body.push(b' ');
-        assert!(crate::post_params(&body[..], true).is_err());
+        assert!(crate::post_params(&body[..]).is_err());
     }
 
     fn row(

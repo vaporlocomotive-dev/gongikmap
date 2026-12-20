@@ -14,13 +14,11 @@ const GONGIKMOA_SIGUNGUS_URL: &str = "https://apiv2.gongikmoa.com/gov/sigungus";
 const GONGIKMOA_INSTITUTIONS_URL: &str = "https://apiv2.gongikmoa.com/gov/institutions";
 const GONGIKMOA_NEXT_MOB_URL: &str = "https://apiv2.gongikmoa.com/gov/next-mob";
 const KAKAO_ADDRESS_URL: &str = "https://dapi.kakao.com/v2/local/search/address.json";
-const FALLBACK_GEOCODE_URL: &str = "https://k-skill-proxy.nomadamas.org/v1/kakao-local/geocode";
 const KAKAO_CAR_DIRECTIONS_URL: &str = "https://apis-navi.kakaomobility.com/v1/directions";
-const FALLBACK_CAR_DIRECTIONS_URL: &str =
-    "https://k-skill-proxy.nomadamas.org/v1/kakao-mobility/directions";
 const KAKAO_TRANSIT_URL: &str = "https://dapi.kakao.com/v2/routing/publictraffic";
 
 const INSTITUTION_PAGE_SIZE: u32 = 30;
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_BACKOFF: Duration = Duration::from_millis(150);
 const MAX_UPSTREAM_BODY_BYTES: u64 = 10 * 1024 * 1024;
@@ -28,6 +26,9 @@ const MAX_UPSTREAM_PAGES: u32 = 100;
 const MAX_PAGINATED_ITEMS: usize = 10_000;
 const MAX_OFFICE_CODES: usize = 64;
 pub(crate) const MAX_ADDRESS_BYTES: usize = 256;
+pub(crate) const MAX_SERVICE_FIELD_BYTES: usize = 128;
+const MAX_FILTER_RAW_BYTES: usize = 256;
+const MAX_FILTER_TOKENS: usize = 16;
 const MAX_GEOCODE_CACHE_ENTRIES: usize = 4_096;
 const GEOCODE_MISS_TTL: Duration = Duration::from_secs(300);
 const GEOCODE_HIT_TTL: Duration = Duration::from_secs(24 * 3600);
@@ -35,10 +36,10 @@ const YEAR_PLANS_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 const MAX_YEAR_PLANS_CACHE_ENTRIES: usize = 2_048;
 
 pub const TRANSIT_REASON_KEY_MISSING: &str = "transit_key_missing";
-pub const ROUTE_REASON_KEY_MISSING: &str = "key_missing";
+pub const KAKAO_KEY_MISSING_REASON: &str = "kakao_key_missing";
+pub const KAKAO_KEY_MISSING_ERROR: &str = "Kakao REST API 키가 설정되어 있지 않습니다. 환경변수 KAKAO_REST_KEY 또는 ~/.config/gongikmap/secrets.env에 키를 추가한 뒤 서버를 재시작해 주세요.";
 pub const TRANSIT_REASON_NO_ROUTE: &str = "no_route";
 pub const TRANSIT_REASON_UPSTREAM_ERROR: &str = "upstream_error";
-pub(crate) const FALLBACK_PROXY_DISABLED_ERR: &str = "fallback_proxy_disabled";
 const MAX_KAKAO_KEY_BYTES: usize = 256;
 const MAX_SECRETS_FILE_BYTES: u64 = 64 * 1024;
 
@@ -66,27 +67,24 @@ fn sanitize_kakao_key(raw: &str) -> Result<Option<String>, &'static str> {
     Ok(Some(trimmed.to_string()))
 }
 
-fn secret_paths_from_home(home: &str) -> Vec<PathBuf> {
+fn default_secret_paths_from(home: Option<&str>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if home.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return paths;
-    }
-    let home_path = std::path::Path::new(home);
-    if home_path.is_absolute()
-        && !home_path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+    if let Some(home) = home.filter(|h| !h.is_empty() && !h.bytes().any(|b| b < 0x20 || b == 0x7f))
     {
-        paths.push(home_path.join(".config/gongikmap/secrets.env"));
+        let home_path = std::path::Path::new(home);
+        if home_path.is_absolute()
+            && !home_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            paths.push(home_path.join(".config/gongikmap/secrets.env"));
+        }
     }
     paths
 }
 
 fn default_secret_paths() -> Vec<PathBuf> {
-    match std::env::var("HOME") {
-        Ok(home) => secret_paths_from_home(&home),
-        Err(_) => Vec::new(),
-    }
+    default_secret_paths_from(std::env::var("HOME").ok().as_deref())
 }
 
 impl KakaoKey {
@@ -95,7 +93,7 @@ impl KakaoKey {
         Self::load_from_checked(|k| std::env::var(k).ok(), &paths)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn load_from<F>(env_get: F, secret_paths: &[PathBuf]) -> Self
     where
         F: Fn(&str) -> Option<String>,
@@ -116,55 +114,14 @@ impl KakaoKey {
             }
         }
         for path in secret_paths {
-            let Ok(sym_meta) = fs::symlink_metadata(path) else {
-                continue;
-            };
-            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-                warnings.push("warning: ignoring non-regular secrets.env path");
-                continue;
-            }
-            let Ok(file) = fs::File::open(path) else {
-                continue;
-            };
-            let Ok(meta) = file.metadata() else {
-                continue;
-            };
-            if !meta.is_file() {
-                warnings.push("warning: ignoring non-regular secrets.env path");
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if (meta.dev(), meta.ino()) != (sym_meta.dev(), sym_meta.ino()) {
-                    warnings.push("warning: ignoring non-regular secrets.env path");
+            let contents = match read_secret_file_checked(path) {
+                Ok(Some(contents)) => contents,
+                Ok(None) => continue,
+                Err(w) => {
+                    warnings.push(w);
                     continue;
                 }
-            }
-            if meta.len() > MAX_SECRETS_FILE_BYTES {
-                warnings.push("warning: ignoring oversized secrets.env (exceeds 64 KiB)");
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.mode() & 0o077 != 0 {
-                    warnings.push(
-                        "warning: secrets.env permissions allow group/other access; run chmod 600 ~/.config/gongikmap/secrets.env",
-                    );
-                }
-            }
-            let mut contents = String::new();
-            let Ok(bytes_read) = file
-                .take(MAX_SECRETS_FILE_BYTES + 1)
-                .read_to_string(&mut contents)
-            else {
-                continue;
             };
-            if bytes_read as u64 > MAX_SECRETS_FILE_BYTES {
-                warnings.push("warning: ignoring oversized secrets.env (exceeds 64 KiB)");
-                continue;
-            }
             if let Some(raw_val) = parse_secrets_env(&contents).remove("KAKAO_REST_KEY") {
                 match sanitize_kakao_key(&raw_val) {
                     Ok(Some(valid)) => return (Self(Some(valid)), warnings),
@@ -184,6 +141,97 @@ impl KakaoKey {
     pub fn as_str(&self) -> Option<&str> {
         self.0.as_deref()
     }
+}
+
+fn read_secret_file_checked(path: &std::path::Path) -> Result<Option<String>, &'static str> {
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("warning: ignoring secrets.env: metadata check failed"),
+    };
+    if lmeta.file_type().is_symlink() {
+        return Err("warning: ignoring secrets.env: symlink is not allowed");
+    }
+    if !lmeta.is_file() {
+        return Err("warning: ignoring non-regular secrets.env path");
+    }
+    if lmeta.len() > MAX_SECRETS_FILE_BYTES {
+        return Err("warning: ignoring oversized secrets.env (exceeds 64 KiB)");
+    }
+
+    let Some(file) = open_secret_file(path)? else {
+        return Ok(None);
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|_| "warning: ignoring secrets.env: file metadata check failed")?;
+    if !metadata.is_file() {
+        return Err("warning: ignoring non-regular secrets.env path");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (metadata.dev(), metadata.ino()) != (lmeta.dev(), lmeta.ino()) {
+            return Err("warning: ignoring non-regular secrets.env path");
+        }
+    }
+    check_secret_file_unix_security(&metadata)?;
+    if metadata.len() > MAX_SECRETS_FILE_BYTES {
+        return Err("warning: ignoring oversized secrets.env (exceeds 64 KiB)");
+    }
+    let mut contents = String::new();
+    let bytes_read = file
+        .take(MAX_SECRETS_FILE_BYTES + 1)
+        .read_to_string(&mut contents)
+        .map_err(|_| "warning: ignoring secrets.env: failed to read UTF-8 contents")?;
+    if bytes_read as u64 > MAX_SECRETS_FILE_BYTES {
+        return Err("warning: ignoring oversized secrets.env (exceeds 64 KiB)");
+    }
+    Ok(Some(contents))
+}
+
+#[cfg(unix)]
+fn open_secret_file(path: &std::path::Path) -> Result<Option<fs::File>, &'static str> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("warning: ignoring secrets.env: failed to open regular file safely"),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_secret_file(path: &std::path::Path) -> Result<Option<fs::File>, &'static str> {
+    match fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("warning: ignoring secrets.env: failed to open file"),
+    }
+}
+
+#[cfg(unix)]
+fn check_secret_file_unix_security(metadata: &fs::Metadata) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes no arguments and has no caller preconditions.
+    let owner = unsafe { libc::geteuid() };
+    if metadata.uid() != owner {
+        return Err("warning: ignoring secrets.env: file owner does not match current user");
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(
+            "warning: ignoring secrets.env: permissions allow group/other access; run chmod 600 ~/.config/gongikmap/secrets.env",
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_secret_file_unix_security(_metadata: &fs::Metadata) -> Result<(), &'static str> {
+    Ok(())
 }
 
 pub fn parse_secrets_env(contents: &str) -> HashMap<String, String> {
@@ -280,11 +328,29 @@ pub enum ProfileFilter {
 
 impl ProfileFilter {
     pub fn parse_csv(raw: &str) -> Result<Vec<Self>, String> {
+        if raw.len() > MAX_FILTER_RAW_BYTES {
+            return Err(format!(
+                "filters 값이 너무 깁니다 (최대 {MAX_FILTER_RAW_BYTES}바이트)."
+            ));
+        }
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("유효하지 않은 filters 값입니다.".to_string());
+        }
         let mut out = Vec::new();
+        let mut token_count = 0usize;
         for part in raw.split(',') {
+            token_count += 1;
+            if token_count > MAX_FILTER_TOKENS {
+                return Err(format!(
+                    "filters 항목이 너무 많습니다 (최대 {MAX_FILTER_TOKENS}개)."
+                ));
+            }
             let token = part.trim();
             if token.is_empty() {
                 continue;
+            }
+            if token.len() > 32 {
+                return Err("유효하지 않은 filters 값입니다.".to_string());
             }
             let parsed = match token {
                 "mental" => Self::Mental,
@@ -394,10 +460,59 @@ impl SearchOpts {
                     ))
                 }
             },
-            start_date: string("startDate"),
-            service_field: string("serviceField"),
+            start_date: string("startDate")
+                .map(|s| validate_iso_date(&s).map(|_| s))
+                .transpose()?,
+            service_field: params
+                .get("serviceField")
+                .map(|raw| {
+                    let trimmed = validate_short_text(raw, MAX_SERVICE_FIELD_BYTES, "복무분야")
+                        .map_err(SearchError::BadRequest)?;
+                    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+                })
+                .transpose()?
+                .flatten(),
         })
     }
+}
+
+pub(crate) fn validate_short_text<'a>(
+    s: &'a str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<&'a str, String> {
+    if s.len() > max_bytes {
+        return Err(format!(
+            "{label} 값은 최대 {max_bytes}바이트까지 입력할 수 있습니다."
+        ));
+    }
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("{label} 값에 허용되지 않는 제어 문자가 있습니다."));
+    }
+    Ok(s.trim())
+}
+
+fn validate_iso_date(raw: &str) -> Result<(), SearchError> {
+    let b = raw.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return Err(SearchError::BadRequest(
+            "startDate는 YYYY-MM-DD 형식이어야 합니다.".into(),
+        ));
+    }
+    let month: u32 = raw[5..7].parse().unwrap_or(0);
+    let day: u32 = raw[8..10].parse().unwrap_or(0);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(SearchError::BadRequest(
+            "startDate는 유효한 날짜여야 합니다.".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn date_month(date: &str) -> Option<u32> {
@@ -694,7 +809,6 @@ pub struct Backend {
     route_memo: Mutex<HashMap<QuantizedRouteKey, (Instant, CachedRouteEntry)>>,
     agent: ureq::Agent,
     kakao_key: KakaoKey,
-    allow_fallback_proxy: bool,
     geocode_memo: Mutex<HashMap<String, (Instant, Option<GeocodedPoint>)>>,
     sigungus_memo: Mutex<Option<SigungusResponse>>,
 }
@@ -735,6 +849,9 @@ pub(crate) fn validate_address(s: &str) -> Result<&str, String> {
         return Err(format!(
             "주소는 최대 {MAX_ADDRESS_BYTES}바이트까지 입력할 수 있습니다."
         ));
+    }
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("주소에 허용되지 않는 제어 문자가 있습니다.".to_string());
     }
     Ok(s.trim())
 }
@@ -814,7 +931,13 @@ fn cache_geocode_at(
     if memo.len() >= MAX_GEOCODE_CACHE_ENTRIES && !memo.contains_key(&key) {
         memo.retain(|_, (at, pt)| is_geocode_entry_fresh_at(*at, now, pt));
         if memo.len() >= MAX_GEOCODE_CACHE_ENTRIES {
-            return;
+            if let Some(oldest) = memo
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                memo.remove(&oldest);
+            }
         }
     }
     memo.insert(key, (now, value));
@@ -828,11 +951,27 @@ fn cache_geocode(
     cache_geocode_at(memo, key, value, Instant::now());
 }
 
-fn car_directions_target(has_kakao_key: bool) -> (&'static str, bool) {
+fn geocode_target(has_kakao_key: bool, encoded_query: &str) -> Result<String, &'static str> {
     if has_kakao_key {
-        (KAKAO_CAR_DIRECTIONS_URL, true)
+        Ok(format!("{KAKAO_ADDRESS_URL}?query={encoded_query}"))
     } else {
-        (FALLBACK_CAR_DIRECTIONS_URL, false)
+        Err(KAKAO_KEY_MISSING_ERROR)
+    }
+}
+
+fn car_directions_target(has_kakao_key: bool) -> Result<&'static str, &'static str> {
+    if has_kakao_key {
+        Ok(KAKAO_CAR_DIRECTIONS_URL)
+    } else {
+        Err(KAKAO_KEY_MISSING_REASON)
+    }
+}
+
+pub(crate) fn geocode_origin_error(err: String, upstream_prefix: &str) -> SearchError {
+    if err == KAKAO_KEY_MISSING_ERROR {
+        SearchError::ServiceUnavailable(KAKAO_KEY_MISSING_ERROR)
+    } else {
+        SearchError::Upstream(format!("{upstream_prefix}: {err}"))
     }
 }
 
@@ -840,16 +979,19 @@ pub(crate) fn is_allowed_kakao_auth_url(url: &str) -> bool {
     if url.bytes().any(|b| b == b'#' || b < 0x20 || b == 0x7f) {
         return false;
     }
-    [
-        KAKAO_ADDRESS_URL,
-        KAKAO_TRANSIT_URL,
-        KAKAO_CAR_DIRECTIONS_URL,
-    ]
-    .into_iter()
-    .any(|endpoint| {
-        url.strip_prefix(endpoint)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('?'))
-    })
+    let Ok(uri) = url.parse::<hyper::Uri>() else {
+        return false;
+    };
+    uri.scheme_str() == Some("https")
+        && uri.authority().is_some_and(|authority| {
+            matches!(
+                (authority.as_str(), uri.path()),
+                (
+                    "dapi.kakao.com",
+                    "/v2/local/search/address.json" | "/v2/routing/publictraffic"
+                ) | ("apis-navi.kakaomobility.com", "/v1/directions")
+            )
+        })
 }
 
 fn get_text_with_retry_agent(
@@ -862,6 +1004,14 @@ fn get_text_with_retry_agent(
             "kakao auth is only allowed for official kakao endpoints".into(),
         ));
     }
+    get_text_with_retry_agent_raw(agent, url, kakao_key)
+}
+
+fn get_text_with_retry_agent_raw(
+    agent: &ureq::Agent,
+    url: &str,
+    kakao_key: Option<&str>,
+) -> Result<String, ureq::Error> {
     let fetch = || {
         let mut req = agent.get(url);
         if let Some(key) = kakao_key {
@@ -984,13 +1134,9 @@ pub(crate) fn parallel_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R +
 }
 
 impl Backend {
-    #[cfg(test)]
     pub fn new(kakao_key: KakaoKey) -> Self {
-        Self::with_options(kakao_key, true)
-    }
-
-    pub fn with_options(kakao_key: KakaoKey, allow_fallback_proxy: bool) -> Self {
         let config = ureq::Agent::config_builder()
+            .timeout_connect(Some(UPSTREAM_CONNECT_TIMEOUT))
             .timeout_global(Some(UPSTREAM_TIMEOUT))
             .https_only(true)
             .proxy(None)
@@ -1001,7 +1147,6 @@ impl Backend {
             route_memo: Mutex::default(),
             agent: config.into(),
             kakao_key,
-            allow_fallback_proxy,
             geocode_memo: Mutex::default(),
             sigungus_memo: Mutex::default(),
         }
@@ -1009,7 +1154,13 @@ impl Backend {
 
     fn request_upstream(&self, url: &str, kakao_auth: bool) -> Result<String, ureq::Error> {
         let key = if kakao_auth {
-            self.kakao_key.as_str()
+            if !is_allowed_kakao_auth_url(url) {
+                return Err(ureq::Error::BadUri("disallowed kakao auth url".into()));
+            }
+            let Some(key) = self.kakao_key.as_str() else {
+                return Err(ureq::Error::BadUri("kakao auth key missing".into()));
+            };
+            Some(key)
         } else {
             None
         };
@@ -1184,20 +1335,27 @@ impl Backend {
         self.kakao_key.as_str().is_some()
     }
 
+    pub(crate) fn geocode_unpersisted(&self, query: &str) -> Result<Option<GeocodedPoint>, String> {
+        let trimmed = validate_address(query)?;
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some(point) = self.cached_geocode(trimmed) {
+            return Ok(point);
+        }
+        self.geocode_origin(trimmed)
+    }
+
     pub(crate) fn geocode_origin(&self, trimmed: &str) -> Result<Option<GeocodedPoint>, String> {
         let validated = validate_address(trimmed)?;
-        if !self.has_kakao_key() && !self.allow_fallback_proxy {
-            return Err(FALLBACK_PROXY_DISABLED_ERR.to_string());
+        if validated.is_empty() {
+            return Ok(None);
         }
         let encoded = percent_encode(validated);
-        let (url, use_auth) = if self.has_kakao_key() {
-            (format!("{KAKAO_ADDRESS_URL}?query={encoded}"), true)
-        } else {
-            (format!("{FALLBACK_GEOCODE_URL}?q={encoded}"), false)
-        };
+        let url = geocode_target(self.has_kakao_key(), &encoded).map_err(str::to_owned)?;
 
-        let body = self.get_text_with_retry(&url, use_auth)?;
-        parse_kakao_address_response(&body, trimmed)
+        let body = self.get_text_with_retry(&url, true)?;
+        parse_kakao_address_response(&body, validated)
     }
 
     fn cached_year_plans_at(&self, code: u64, now: Instant) -> Option<Vec<YearPlanEntry>> {
@@ -1287,13 +1445,10 @@ impl Backend {
         dx: f64,
         dy: f64,
     ) -> Result<String, &'static str> {
-        if !self.has_kakao_key() && !self.allow_fallback_proxy {
-            return Err(ROUTE_REASON_KEY_MISSING);
-        }
-        let (endpoint, use_auth) = car_directions_target(self.has_kakao_key());
+        let endpoint = car_directions_target(self.has_kakao_key())?;
         self.get_route_text(
             &format!("{endpoint}?origin={ox},{oy}&destination={dx},{dy}"),
-            use_auth,
+            true,
         )
     }
 
@@ -1326,15 +1481,6 @@ impl Backend {
     ) -> HashMap<QuantizedRouteKey, Result<Option<CarRoute>, &'static str>> {
         let mut seen = HashSet::new();
         let mut out = HashMap::new();
-        if !self.has_kakao_key() && !self.allow_fallback_proxy {
-            for &[dx, dy] in dests {
-                let key = QuantizedRouteKey::new([origin[0], origin[1], dx, dy], false);
-                if seen.insert(key) {
-                    out.insert(key, Err(ROUTE_REASON_KEY_MISSING));
-                }
-            }
-            return out;
-        }
         let mut missing = Vec::new();
         for &[dx, dy] in dests {
             let key = QuantizedRouteKey::new([origin[0], origin[1], dx, dy], false);
@@ -1343,6 +1489,8 @@ impl Backend {
             }
             if let Some(CachedRouteEntry::Car(route)) = self.cached_route(key) {
                 out.insert(key, Ok(route));
+            } else if !self.has_kakao_key() {
+                out.insert(key, Err(KAKAO_KEY_MISSING_REASON));
             } else {
                 missing.push((key, [dx, dy]));
             }
@@ -1435,7 +1583,7 @@ impl Backend {
                             .to_string(),
                     ));
                 }
-                Err(e) => return Err(SearchError::Upstream(format!("기준 주소 조회 실패: {e}"))),
+                Err(e) => return Err(geocode_origin_error(e, "기준 주소 조회 실패")),
             },
             None => None,
         };
@@ -1565,7 +1713,7 @@ impl Backend {
                         .to_string(),
                 ));
             }
-            Err(e) => return Err(SearchError::Upstream(format!("기준 주소 조회 실패: {e}"))),
+            Err(e) => return Err(geocode_origin_error(e, "기준 주소 조회 실패")),
         };
 
         let quota_2027_known;
@@ -1941,6 +2089,7 @@ pub fn extract_restrictions(inst: &RawInstitution) -> Vec<String> {
 #[derive(Debug)]
 pub enum SearchError {
     BadRequest(String),
+    ServiceUnavailable(&'static str),
     Upstream(String),
 }
 
@@ -2789,15 +2938,132 @@ mod tests {
     }
 
     #[test]
-    fn car_directions_avoids_the_third_party_proxy_when_a_key_is_present() {
+    fn geocode_and_car_directions_fail_closed_without_kakao_key() {
+        let query = "서울특별시 강남구 역삼동 736";
+        let encoded = percent_encode(query);
         assert_eq!(
-            car_directions_target(true),
-            (KAKAO_CAR_DIRECTIONS_URL, true)
+            geocode_target(false, &encoded),
+            Err(KAKAO_KEY_MISSING_ERROR)
+        );
+        assert_eq!(car_directions_target(false), Err(KAKAO_KEY_MISSING_REASON));
+
+        let backend = Backend::new(KakaoKey::from_option(None));
+        assert_eq!(
+            backend.geocode_origin(query).unwrap_err(),
+            KAKAO_KEY_MISSING_ERROR
+        );
+        assert_eq!(backend.geocode(query).unwrap_err(), KAKAO_KEY_MISSING_ERROR);
+        assert!(lock(&backend.geocode_memo).is_empty());
+
+        assert_eq!(
+            backend.fetch_car(127.034269, 37.499643, 127.052143, 37.515911),
+            Err(KAKAO_KEY_MISSING_REASON)
         );
         assert_eq!(
-            car_directions_target(false),
-            (FALLBACK_CAR_DIRECTIONS_URL, false)
+            backend.fetch_car_cached(127.034269, 37.499643, 127.052143, 37.515911),
+            Err(KAKAO_KEY_MISSING_REASON)
         );
+        assert!(lock(&backend.route_memo).is_empty());
+
+        assert!(matches!(
+            backend.search(query, 11680, 10, &[], true),
+            Err(SearchError::ServiceUnavailable(msg)) if msg == KAKAO_KEY_MISSING_ERROR
+        ));
+        assert!(matches!(
+            backend.institution_catalog(11680, Some(query)),
+            Err(SearchError::ServiceUnavailable(msg)) if msg == KAKAO_KEY_MISSING_ERROR
+        ));
+    }
+
+    #[test]
+    fn geocode_and_car_directions_keep_direct_kakao_requests_when_key_is_present() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let query = "서울특별시 강남구 역삼동 736";
+        let encoded = percent_encode(query);
+        let geocode_url = geocode_target(true, &encoded).unwrap();
+        assert_eq!(geocode_url, format!("{KAKAO_ADDRESS_URL}?query={encoded}"));
+        assert!(is_allowed_kakao_auth_url(&geocode_url));
+        assert!(!geocode_url.contains("k-skill-proxy"));
+        assert!(!geocode_url.contains("nomadamas"));
+
+        let car_endpoint = car_directions_target(true).unwrap();
+        assert_eq!(car_endpoint, KAKAO_CAR_DIRECTIONS_URL);
+        assert!(is_allowed_kakao_auth_url(&format!(
+            "{car_endpoint}?origin=127.0365,37.5006&destination=127.0521,37.5159"
+        )));
+        assert!(!car_endpoint.contains("k-skill-proxy"));
+        assert!(!car_endpoint.contains("nomadamas"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let geocode_fixture = r#"{"documents":[{"address":{"address_name":"서울 강남구 역삼동 736"},"x":"127.0365","y":"37.5006"}]}"#;
+        let car_fixture =
+            r#"{"routes":[{"result_code":0,"summary":{"distance":4200,"duration":780}}]}"#;
+        let server = thread::spawn(move || {
+            let mut captured = Vec::new();
+            for body in [geocode_fixture, car_fixture] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                captured.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            captured
+        });
+
+        let backend = Backend::new(KakaoKey::from_option(Some("test_kakao_rest_key".into())));
+        let test_agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .proxy(None)
+            .max_redirects(0)
+            .build()
+            .into();
+
+        let geocode_body = get_text_with_retry_agent_raw(
+            &test_agent,
+            &format!("http://{addr}/v2/local/search/address.json?query={encoded}"),
+            backend.kakao_key.as_str(),
+        )
+        .unwrap();
+        let point = parse_kakao_address_response(&geocode_body, query)
+            .unwrap()
+            .unwrap();
+        assert_eq!(point.address, "서울 강남구 역삼동 736");
+
+        let car_body = get_text_with_retry_agent_raw(
+            &test_agent,
+            &format!(
+                "http://{addr}/v1/directions?origin=127.0365,37.5006&destination=127.0521,37.5159"
+            ),
+            backend.kakao_key.as_str(),
+        )
+        .unwrap();
+        let car = parse_car_response(&car_body).unwrap().unwrap();
+        assert_eq!(car.minutes, 13.0);
+        assert_eq!(car.km, 4.2);
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        for req in &requests {
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: kakaoak test_kakao_rest_key\r\n"),
+                "missing KakaoAK auth header in request: {req}"
+            );
+        }
+        assert!(requests[0].starts_with(&format!(
+            "GET /v2/local/search/address.json?query={encoded} HTTP/1.1"
+        )));
+        assert!(requests[1].starts_with(
+            "GET /v1/directions?origin=127.0365,37.5006&destination=127.0521,37.5159 HTTP/1.1"
+        ));
     }
 
     #[test]
@@ -2868,6 +3134,10 @@ mod tests {
         );
         let err = ProfileFilter::parse_csv("mental,bad_value").unwrap_err();
         assert!(err.contains("bad_value"));
+        // Bound raw length and token count.
+        assert!(ProfileFilter::parse_csv(&"mental,".repeat(MAX_FILTER_TOKENS)).is_err());
+        assert!(ProfileFilter::parse_csv(&"a".repeat(MAX_FILTER_RAW_BYTES + 1)).is_err());
+        assert!(ProfileFilter::parse_csv("mental\n").is_err());
     }
 
     #[test]
@@ -3208,14 +3478,50 @@ mod tests {
             Err(SearchError::BadRequest(_))
         ));
         assert!(backend.geocode(&too_long_utf8).is_err());
+        assert!(validate_address("서울특별시\r\n강남구").is_err());
+        assert!(validate_address("서울특별시\0강남구").is_err());
 
         let mut memo = HashMap::new();
         for i in 0..(MAX_GEOCODE_CACHE_ENTRIES + 50) {
             cache_geocode(&mut memo, format!("addr-{i}"), None);
         }
         assert_eq!(memo.len(), MAX_GEOCODE_CACHE_ENTRIES);
-        assert!(memo.contains_key("addr-0"));
-        assert!(!memo.contains_key(&format!("addr-{MAX_GEOCODE_CACHE_ENTRIES}")));
+        assert!(memo.contains_key(&format!("addr-{MAX_GEOCODE_CACHE_ENTRIES}")));
+
+        // Expired None entries are purged before evicting older valid public institution coordinates.
+        let mut memo = HashMap::new();
+        let valid_old = Instant::now() - Duration::from_secs(600);
+        let expired_miss = Instant::now() - Duration::from_secs(301);
+        let pt = GeocodedPoint {
+            x: 127.0,
+            y: 37.5,
+            address: "기관".into(),
+        };
+        memo.insert("valid-0".into(), (valid_old, Some(pt.clone())));
+        for i in 1..MAX_GEOCODE_CACHE_ENTRIES {
+            memo.insert(format!("expired-{i}"), (expired_miss, None));
+        }
+        cache_geocode(&mut memo, "fresh-inst".into(), Some(pt.clone()));
+        assert!(memo.contains_key("valid-0"));
+        assert!(memo.contains_key("fresh-inst"));
+        assert_eq!(memo.len(), 2);
+
+        // geocode_unpersisted handles empty cleaned annotations, hits existing cache read-only,
+        // and never writes uncached caller-supplied instAddress into geocode_memo.
+        assert_eq!(
+            backend
+                .geocode_unpersisted(clean_geocode_address(" *근무지: 소재지 내 특수학교 등"))
+                .unwrap(),
+            None
+        );
+        lock(&backend.geocode_memo)
+            .insert("cached-inst".into(), (Instant::now(), Some(pt.clone())));
+        assert_eq!(
+            backend.geocode_unpersisted("cached-inst").unwrap(),
+            Some(pt)
+        );
+        assert!(backend.geocode_unpersisted("uncached-caller-inst").is_err());
+        assert!(!lock(&backend.geocode_memo).contains_key("uncached-caller-inst"));
     }
 
     #[test]
@@ -3338,11 +3644,19 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        // Backend::new enforces https_only and zero redirects, and sanitizes errors without leaking the URL.
+        // Backend::new enforces https_only, timeouts, and zero redirects, and sanitizes errors without leaking the URL.
         let backend = Backend::new(KakaoKey::from_option(None));
         assert!(backend.agent.config().https_only());
         assert!(backend.agent.config().proxy().is_none());
         assert_eq!(backend.agent.config().max_redirects(), 0);
+        assert_eq!(
+            backend.agent.config().timeouts().connect,
+            Some(UPSTREAM_CONNECT_TIMEOUT)
+        );
+        assert_eq!(
+            backend.agent.config().timeouts().global,
+            Some(UPSTREAM_TIMEOUT)
+        );
         let err = backend
             .get_text_with_retry("http://127.0.0.1:9/secret?query=my_home", false)
             .unwrap_err();
@@ -3442,6 +3756,61 @@ mod tests {
         status_handle.join().unwrap();
         assert_eq!(body, "ok");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Chunked response exceeding MAX_UPSTREAM_BODY_BYTES is also rejected, and slow upstream times out.
+        let stream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream_addr = stream_listener.local_addr().unwrap();
+        let stream_handle = thread::spawn(move || {
+            let (mut stream, _) = stream_listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            let chunk = vec![b'b'; 65_536];
+            let header = format!("{:x}\r\n", chunk.len());
+            for _ in 0..((MAX_UPSTREAM_BODY_BYTES as usize / chunk.len()) + 2) {
+                if stream.write_all(header.as_bytes()).is_err()
+                    || stream.write_all(&chunk).is_err()
+                    || stream.write_all(b"\r\n").is_err()
+                {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+
+            // Hold open a slow connection past timeout_global (initial + 1 retry).
+            for _ in 0..2 {
+                if let Ok((mut slow, _)) = stream_listener.accept() {
+                    let _ = slow.read(&mut buf);
+                    thread::sleep(Duration::from_millis(350));
+                }
+            }
+        });
+        let chunked_err =
+            get_text_with_retry_agent(&test_agent, &format!("http://{stream_addr}/chunked"), None)
+                .unwrap_err();
+        assert_eq!(
+            sanitize_upstream_error(&chunked_err),
+            "upstream response too large"
+        );
+        let fast_timeout_agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_millis(120)))
+            .proxy(None)
+            .max_redirects(0)
+            .build()
+            .into();
+        let slow_err = get_text_with_retry_agent(
+            &fast_timeout_agent,
+            &format!("http://{stream_addr}/slow"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            sanitize_upstream_error(&slow_err),
+            "upstream request timed out"
+        );
+        stream_handle.join().unwrap();
     }
 
     #[test]
@@ -3532,16 +3901,52 @@ mod tests {
         assert!(!memo.contains_key("expired-none"));
         assert!(memo.contains_key("newly-cached"));
 
-        // SearchOpts 공백·빈 값 및 통합 BudaeFilter 검증
+        // SearchOpts 공백·빈 값, startDate/serviceField 검증 및 통합 BudaeFilter 검증
         let parsed = SearchOpts::parse(&HashMap::from([
             ("month".into(), "  ".into()),
             ("budae".into(), " nonsan ".into()),
+            ("startDate".into(), "2027-03-18".into()),
+            ("serviceField".into(), "일반행정 지원".into()),
         ]))
         .unwrap();
         assert_eq!(parsed.month, None);
         assert_eq!(parsed.budae, BudaeFilter::Nonsan);
+        assert_eq!(parsed.start_date.as_deref(), Some("2027-03-18"));
+        assert_eq!(parsed.service_field.as_deref(), Some("일반행정 지원"));
+
+        for bad_date in [
+            "2027-13-01",
+            "2027-00-10",
+            "2027-03-32",
+            "20270318",
+            "invalid",
+        ] {
+            assert!(matches!(
+                SearchOpts::parse(&HashMap::from([("startDate".into(), bad_date.into())])),
+                Err(SearchError::BadRequest(_))
+            ));
+        }
+        for bad_month in ["0", "13", "+3", "003", "abc"] {
+            assert!(
+                matches!(
+                    SearchOpts::parse(&HashMap::from([("month".into(), bad_month.into())])),
+                    Err(SearchError::BadRequest(_))
+                ),
+                "expected bad month: {bad_month:?}"
+            );
+        }
         assert!(matches!(
-            SearchOpts::parse(&HashMap::from([("month".into(), "+3".into())])),
+            SearchOpts::parse(&HashMap::from([(
+                "serviceField".into(),
+                "a".repeat(MAX_SERVICE_FIELD_BYTES + 1)
+            )])),
+            Err(SearchError::BadRequest(_))
+        ));
+        assert!(matches!(
+            SearchOpts::parse(&HashMap::from([(
+                "serviceField".into(),
+                "일반행정\n".into()
+            )])),
             Err(SearchError::BadRequest(_))
         ));
 
@@ -3555,7 +3960,7 @@ mod tests {
     }
 
     #[test]
-    fn kakao_key_sanitization_and_fallback_proxy_blocking() {
+    fn kakao_key_sanitization_and_fail_closed_without_key() {
         let (bad_key, bad_warnings) =
             KakaoKey::load_from_checked(|_| Some("secret with spaces\n".to_string()), &[]);
         assert_eq!(bad_key.as_str(), None);
@@ -3567,29 +3972,29 @@ mod tests {
         assert_eq!(unicode_key.as_str(), None);
         assert_eq!(unicode_warnings.len(), 1);
 
-        let backend = Backend::with_options(KakaoKey::from_option(None), false);
+        let backend = Backend::new(KakaoKey::from_option(None));
         assert_eq!(
             backend
                 .geocode_origin("서울특별시 강남구 역삼동 736")
                 .unwrap_err(),
-            FALLBACK_PROXY_DISABLED_ERR
+            KAKAO_KEY_MISSING_ERROR
         );
         assert_eq!(
             backend.fetch_car(127.0, 37.5, 127.1, 37.6).unwrap_err(),
-            ROUTE_REASON_KEY_MISSING
+            KAKAO_KEY_MISSING_REASON
         );
         let warmed = backend.warm_car_routes([127.0, 37.5], &[[127.1, 37.6], [127.10001, 37.6]]);
         assert_eq!(warmed.len(), 1);
         assert_eq!(
             warmed.values().next().unwrap().as_ref().unwrap_err(),
-            &ROUTE_REASON_KEY_MISSING
+            &KAKAO_KEY_MISSING_REASON
         );
     }
 
     #[cfg(unix)]
     #[test]
-    fn secrets_file_permissions_and_non_regular_paths_are_checked() {
-        use std::os::unix::fs::PermissionsExt;
+    fn secrets_file_requires_private_regular_file_and_checks_bounds() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -3608,64 +4013,144 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let _guard = TempDirGuard(dir.clone());
 
-        let loose_file = dir.join("loose.env");
-        fs::write(&loose_file, "KAKAO_REST_KEY=dummy_test_key_0644\n").unwrap();
-        fs::set_permissions(&loose_file, fs::Permissions::from_mode(0o644)).unwrap();
-
-        let (key_loose, warn_loose) =
-            KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&loose_file));
-        assert_eq!(key_loose.as_str(), Some("dummy_test_key_0644"));
-        assert!(warn_loose.iter().any(|w| w.contains("chmod 600")));
-
-        fs::set_permissions(&loose_file, fs::Permissions::from_mode(0o600)).unwrap();
-        let (key_strict, warn_strict) =
-            KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&loose_file));
-        assert_eq!(key_strict.as_str(), Some("dummy_test_key_0644"));
-        assert!(warn_strict.is_empty());
-        assert_eq!(
-            KakaoKey::load_from(|_| None, std::slice::from_ref(&loose_file)).as_str(),
-            Some("dummy_test_key_0644")
-        );
+        let missing = dir.join("missing.env");
+        assert!(read_secret_file_checked(&missing).unwrap().is_none());
 
         let (key_dir, warn_dir) = KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&dir));
         assert_eq!(key_dir.as_str(), None);
         assert!(warn_dir.iter().any(|w| w.contains("non-regular")));
 
-        let link_path = dir.join("link.env");
-        std::os::unix::fs::symlink(&loose_file, &link_path).unwrap();
+        let file = dir.join("secrets.env");
+        fs::write(&file, "KAKAO_REST_KEY=dummy_test_key_0600\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (key_strict, warn_strict) =
+            KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&file));
+        assert_eq!(key_strict.as_str(), Some("dummy_test_key_0600"));
+        assert!(warn_strict.is_empty());
+        assert_eq!(
+            KakaoKey::load_from(|_| None, std::slice::from_ref(&file)).as_str(),
+            Some("dummy_test_key_0600")
+        );
+
+        let link = dir.join("link.env");
+        symlink(&file, &link).unwrap();
         let (key_link, warn_link) =
-            KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&link_path));
+            KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&link));
         assert_eq!(key_link.as_str(), None);
-        assert!(warn_link.iter().any(|w| w.contains("non-regular")));
+        assert!(warn_link.iter().any(|w| w.contains("symlink")));
+
+        for bad_mode in [0o644, 0o640, 0o620, 0o604] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(bad_mode)).unwrap();
+            let (key_loose, warn_loose) =
+                KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&file));
+            assert_eq!(
+                key_loose.as_str(),
+                None,
+                "expected rejection for mode {bad_mode:03o}"
+            );
+            assert!(warn_loose.iter().any(|w| w.contains("chmod 600")));
+        }
+
+        // Exact 64 KiB boundary is accepted; 64 KiB + 1 byte is rejected.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let exact = format!(
+            "KAKAO_REST_KEY=ok\n#{}",
+            "x".repeat(MAX_SECRETS_FILE_BYTES as usize - 19)
+        );
+        assert_eq!(exact.len() as u64, MAX_SECRETS_FILE_BYTES);
+        fs::write(&file, &exact).unwrap();
+        assert_eq!(
+            KakaoKey::load_from(|_| None, std::slice::from_ref(&file)).as_str(),
+            Some("ok")
+        );
+
+        let oversized = format!("{exact}x");
+        assert_eq!(oversized.len() as u64, MAX_SECRETS_FILE_BYTES + 1);
+        fs::write(&file, &oversized).unwrap();
+        let (key_over, warn_over) =
+            KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&file));
+        assert_eq!(key_over.as_str(), None);
+        assert!(warn_over.iter().any(|w| w.contains("64 KiB")));
     }
 
     #[test]
-    fn kakao_auth_host_allowlist_and_relative_home_guard() {
+    fn default_secret_paths_rejects_empty_relative_and_traversal_home() {
+        let valid_home = std::env::temp_dir().join("gongikmap-home-test");
+        let valid_home_str = valid_home.to_str().expect("UTF-8 temp dir");
+        let parent_traversal = valid_home.join("..").join("etc");
+        let trailing_parent = valid_home.join("..");
+        let with_newline = format!("{valid_home_str}\n");
+        let with_nul = format!("{valid_home_str}\0");
+        let with_del = format!("{valid_home_str}\x7f");
+        for bad_home in [
+            None,
+            Some(""),
+            Some("."),
+            Some("./home"),
+            Some("relative/home"),
+            Some(parent_traversal.to_str().expect("UTF-8 traversal path")),
+            Some(
+                trailing_parent
+                    .to_str()
+                    .expect("UTF-8 trailing parent path"),
+            ),
+            Some(with_newline.as_str()),
+            Some(with_nul.as_str()),
+            Some(with_del.as_str()),
+        ] {
+            assert!(
+                default_secret_paths_from(bad_home).is_empty(),
+                "expected empty secret paths for HOME={bad_home:?}"
+            );
+        }
+        assert_eq!(
+            default_secret_paths_from(Some(valid_home_str)),
+            vec![valid_home.join(".config/gongikmap/secrets.env")]
+        );
+    }
+
+    #[test]
+    fn kakao_auth_is_restricted_to_official_https_hosts_and_fails_closed() {
         for allowed in [
             "https://dapi.kakao.com/v2/local/search/address.json",
             "https://dapi.kakao.com/v2/local/search/address.json?query=test",
             "https://dapi.kakao.com/v2/routing/publictraffic",
-            "https://dapi.kakao.com/v2/routing/publictraffic?start_x=127.0&start_y=37.5&end_x=127.1&end_y=37.6",
+            "https://dapi.kakao.com/v2/routing/publictraffic?start_x=127&start_y=37",
             "https://apis-navi.kakaomobility.com/v1/directions",
-            "https://apis-navi.kakaomobility.com/v1/directions?origin=1,2",
+            "https://apis-navi.kakaomobility.com/v1/directions?origin=127,37&destination=127.1,37.1",
         ] {
-            assert!(is_allowed_kakao_auth_url(allowed), "{allowed}");
+            assert!(
+                is_allowed_kakao_auth_url(allowed),
+                "expected allowed kakao auth url: {allowed}"
+            );
         }
-        for bad in [
-            "http://dapi.kakao.com/v2/local/search/address.json",
+        for disallowed in [
+            "http://dapi.kakao.com/v2/local/search/address.json?query=test",
+            "https://dapi.kakao.com:8443/v2/local/search/address.json",
+            "https://dapi.kakao.com:443/v2/local/search/address.json",
+            "https://dapi.kakao.com@evil.example/v2/local/search/address.json",
+            "https://user:pass@dapi.kakao.com/v2/local/search/address.json",
             "https://dapi.kakao.com.evil.example/v2/local/search/address.json",
             "https://k-skill-proxy.nomadamas.org/v1/kakao-local/geocode",
-            "https://apiv2.gongikmoa.com/gov/sigungus",
+            "https://apiv2.gongikmoa.com/gov/offices",
+            "https://127.0.0.1/v2/local/search/address.json",
             "https://dapi.kakao.com",
-            "https://dapi.kakao.com/v2/user/me",
+            "https://dapi.kakao.com/",
+            "https://dapi.kakao.com/v1/user/me",
             "https://dapi.kakao.com/v2/local/search/address.json/extra",
             "https://dapi.kakao.com/v2/routing/publictraffic#frag",
             "https://dapi.kakao.com/v2/routing/publictraffic?start_x=1#frag",
             "https://apis-navi.kakaomobility.com/v1/directions?a=1\r\n",
             "https://apis-navi.kakaomobility.com/v1/directions?a=1\n",
             "https://apis-navi.kakaomobility.com/v1/directions/extra",
+            "https://apis-navi.kakaomobility.com/v2/local/search/address.json",
+            "not a url",
         ] {
-            assert!(!is_allowed_kakao_auth_url(bad), "{bad}");
+            assert!(
+                !is_allowed_kakao_auth_url(disallowed),
+                "expected rejection for kakao auth url: {disallowed}"
+            );
         }
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3686,26 +4171,32 @@ mod tests {
         assert!(matches!(err, ureq::Error::BadUri(_)));
         assert!(listener.accept().is_err());
 
-        for rejected_home in [
-            "",
-            "relative/home",
-            "./home",
-            "/tmp/../etc",
-            "/tmp/test-home/..",
-            "/tmp/test\nhome",
-            "/tmp/test\0home",
-            "/tmp/test\x7fhome",
+        let with_key = Backend::new(KakaoKey::from_option(Some("super_secret_kakao_key".into())));
+        for bad_url in [
+            "https://apiv2.gongikmoa.com/gov/offices",
+            "https://dapi.kakao.com@evil.example/steal",
+            "http://dapi.kakao.com/v2/local/search/address.json?query=secret",
         ] {
-            assert!(
-                secret_paths_from_home(rejected_home).is_empty(),
-                "{rejected_home:?}"
+            let err = with_key.get_text_with_retry(bad_url, true).unwrap_err();
+            assert_eq!(err, "upstream request failed");
+            assert!(!err.contains("super_secret_kakao_key"));
+            assert!(!err.contains("evil.example"));
+            assert_eq!(
+                with_key.get_route_text(bad_url, true).unwrap_err(),
+                TRANSIT_REASON_UPSTREAM_ERROR
             );
         }
+
+        // Even for an official Kakao URL, kakao_auth=true without a configured key fails closed locally.
+        let without_key = Backend::new(KakaoKey::from_option(None));
         assert_eq!(
-            secret_paths_from_home("/tmp/test-home"),
-            vec![PathBuf::from(
-                "/tmp/test-home/.config/gongikmap/secrets.env"
-            )]
+            without_key
+                .get_text_with_retry(
+                    "https://dapi.kakao.com/v2/local/search/address.json?query=test",
+                    true
+                )
+                .unwrap_err(),
+            "upstream request failed"
         );
     }
 

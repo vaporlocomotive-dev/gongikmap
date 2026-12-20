@@ -5,10 +5,14 @@ use serde_json::Value;
 
 use crate::commute_zone::{fetch_slots, required_address};
 use crate::service::{
-    clean_geocode_address, haversine_m, round_1dp, route_result, workplace_note, Backend, CarRoute,
-    GeocodedPoint, SearchError, TransitRoute, TRANSIT_REASON_KEY_MISSING,
+    clean_geocode_address, geocode_origin_error, haversine_m, round_1dp, route_result,
+    validate_short_text, workplace_note, Backend, CarRoute, GeocodedPoint, SearchError,
+    TransitRoute, KAKAO_KEY_MISSING_ERROR, TRANSIT_REASON_KEY_MISSING,
     TRANSIT_REASON_UPSTREAM_ERROR,
 };
+
+const MAX_NAME_BYTES: usize = 128;
+const MAX_WORKPLACE_NOTE_BYTES: usize = 256;
 
 pub(crate) fn geocode_origin(
     backend: &Backend,
@@ -16,7 +20,7 @@ pub(crate) fn geocode_origin(
 ) -> Result<GeocodedPoint, SearchError> {
     backend
         .geocode_origin(address)
-        .map_err(|e| SearchError::Upstream(format!("기준 주소 조회 실패: {e}")))?
+        .map_err(|e| geocode_origin_error(e, "출발지 주소 조회에 실패했습니다."))?
         .ok_or_else(|| SearchError::BadRequest("출발지 주소를 찾을 수 없습니다.".into()))
 }
 
@@ -246,7 +250,7 @@ fn parse_request(p: &HashMap<String, String>) -> Result<Request<'_>, SearchError
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
         .map(|v| {
-            if !v.bytes().all(|b| b.is_ascii_digit()) {
+            if v.len() > 20 || !v.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(SearchError::BadRequest(
                     "유효한 기관 코드가 필요합니다.".into(),
                 ));
@@ -262,7 +266,7 @@ fn parse_request(p: &HashMap<String, String>) -> Result<Request<'_>, SearchError
             .map(|v| v.trim())
             .filter(|v| !v.is_empty())
             .map(|v| {
-                if !v.bytes().all(|b| b.is_ascii_digit()) {
+                if v.len() > 10 || !v.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(SearchError::BadRequest(
                         "유효한 시·군·구 코드가 필요합니다.".into(),
                     ));
@@ -278,18 +282,37 @@ fn parse_request(p: &HashMap<String, String>) -> Result<Request<'_>, SearchError
             "기관 주소 또는 시·군·구와 기관 코드가 필요합니다.".into(),
         ));
     }
+    let lookup_by_code = inst_address.is_empty();
+    let name = if lookup_by_code {
+        String::new()
+    } else {
+        match p.get("name") {
+            Some(raw) => validate_short_text(raw, MAX_NAME_BYTES, "기관명")
+                .map_err(SearchError::BadRequest)?
+                .to_owned(),
+            None => String::new(),
+        }
+    };
+    let workplace_note_val = if lookup_by_code {
+        None
+    } else {
+        match p.get("workplaceNote") {
+            Some(raw) => {
+                let trimmed = validate_short_text(raw, MAX_WORKPLACE_NOTE_BYTES, "근무지 안내")
+                    .map_err(SearchError::BadRequest)?;
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            None => None,
+        }
+    };
     Ok(Request {
         address,
         sigungu,
         dest: Destination {
             code,
-            name: p.get("name").cloned().unwrap_or_default(),
+            name,
             address: inst_address.into(),
-            workplace_note: p
-                .get("workplaceNote")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            workplace_note: workplace_note_val,
             ..Default::default()
         },
     })
@@ -324,10 +347,7 @@ fn resolve_dest_point(
     match clean {
         "" => Ok(None),
         _ if lookup_by_code => backend.geocode(clean),
-        _ => match backend.cached_geocode(clean) {
-            Some(cached) => Ok(cached),
-            None => backend.geocode_origin(clean),
-        },
+        _ => backend.geocode_unpersisted(clean),
     }
 }
 
@@ -412,9 +432,7 @@ pub(crate) fn detail(
         result => {
             response.reason = Some(
                 match result {
-                    Err(ref e) if e == crate::service::FALLBACK_PROXY_DISABLED_ERR => {
-                        "카카오 REST 키가 설정되지 않았고 외부 폴백 프록시가 비활성화되어 위치를 조회할 수 없습니다."
-                    }
+                    Err(ref e) if e == KAKAO_KEY_MISSING_ERROR => KAKAO_KEY_MISSING_ERROR,
                     Err(_) => "기관 위치 조회에 실패했습니다.",
                     Ok(_) => "확인할 수 있는 근무지 주소가 없습니다.",
                 }
@@ -479,6 +497,8 @@ mod tests {
             "address=x&sigungu=1",
             "address=x&instAddress=%20",
             "address=x&sigungu=0&code=3",
+            "address=x&sigungu=%2B1&code=3",
+            "address=x&sigungu=1&code=%2B3",
             "address=x&sigungu=1&code=abc",
             "instAddress=A",
         ] {
@@ -488,7 +508,7 @@ mod tests {
                 "{query}"
             );
             let body = serde_json::to_vec(&p).unwrap();
-            let json = crate::post_params(&body[..], true).unwrap();
+            let json = crate::post_params(&body[..]).unwrap();
             assert!(matches!(
                 parse_request(&json),
                 Err(SearchError::BadRequest(_))
@@ -498,6 +518,51 @@ mod tests {
         assert_eq!(parse_request(&p).unwrap().dest.code, Some(30000556));
         let p = crate::parse_query("address=x&instAddress=%20A%20&name=office");
         assert_eq!(parse_request(&p).unwrap().dest.address, "A");
+        let long_name = HashMap::from([
+            ("address".into(), "x".into()),
+            ("instAddress".into(), "A".into()),
+            ("name".into(), "a".repeat(MAX_NAME_BYTES + 1)),
+        ]);
+        assert!(matches!(
+            parse_request(&long_name),
+            Err(SearchError::BadRequest(_))
+        ));
+        let long_note = HashMap::from([
+            ("address".into(), "x".into()),
+            ("instAddress".into(), "A".into()),
+            (
+                "workplaceNote".into(),
+                "a".repeat(MAX_WORKPLACE_NOTE_BYTES + 1),
+            ),
+        ]);
+        assert!(matches!(
+            parse_request(&long_note),
+            Err(SearchError::BadRequest(_))
+        ));
+        let ctl_note = HashMap::from([
+            ("address".into(), "x".into()),
+            ("instAddress".into(), "A".into()),
+            ("workplaceNote".into(), "근무지\n줄바꿈\t탭".into()),
+        ]);
+        assert!(matches!(
+            parse_request(&ctl_note),
+            Err(SearchError::BadRequest(_))
+        ));
+        let lookup_with_long_note = HashMap::from([
+            ("address".into(), "x".into()),
+            ("sigungu".into(), "11680".into()),
+            ("code".into(), "30000556".into()),
+            ("name".into(), "n".repeat(MAX_NAME_BYTES + 1)),
+            (
+                "workplaceNote".into(),
+                format!("{}\n\t{}", "가".repeat(120), "나".repeat(50)),
+            ),
+        ]);
+        let parsed_lookup = parse_request(&lookup_with_long_note).unwrap();
+        assert_eq!(parsed_lookup.dest.code, Some(30000556));
+        assert!(parsed_lookup.dest.address.is_empty());
+        assert!(parsed_lookup.dest.name.is_empty());
+        assert!(parsed_lookup.dest.workplace_note.is_none());
     }
 
     #[test]

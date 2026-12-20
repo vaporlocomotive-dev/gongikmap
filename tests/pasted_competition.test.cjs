@@ -251,19 +251,29 @@ test("handles adversarial 512KB malformed HTML and extreme spans in linear time"
   assert.equal(parsed.items[1].insName, "서초구청");
 });
 
-test("handles date/header ReDoS payloads in linear time", () => {
-  const redosDate = "복무기관명\t소집일자\t공석\t1지망\n강남구청\t" + "a" + " ".repeat(50000) + "(월)" + " ".repeat(50000) + "x\t1\t5";
-  const redosHeader = "복무기관명\t소집일자\t공석\t1지망\t" + "(단위".repeat(100000) + "\n강남구청\t2027-03-18\t1\t5\t비고";
+test("blocks paste-mode ReDoS payloads, enforces UTF-8 512KB cap, and rejects oversized rows/columns", () => {
+  // ReDoS regression: normalizeDateCell & normalizeHeaderText must stay linear
+  const dateRedos = "복무기관명\t소집일자\t공석\t1지망\n강남구청\t" + "a" + " ".repeat(200000) + "b\t1\t1";
+  const dateRedosWeekday = "복무기관명\t소집일자\t공석\t1지망\n강남구청\t" + "a" + " ".repeat(50000) + "(월)" + " ".repeat(50000) + "x\t1\t5";
+  const headerRedos = "복무기관명\t" + "(단위".repeat(50000) + "\t소집일자\t공석\t1지망\n강남구청\t비고\t2027-01-01\t1\t1";
+  const headerRedosEnd = "복무기관명\t소집일자\t공석\t1지망\t" + "(단위".repeat(70000) + "\n강남구청\t2027-03-18\t1\t5\t비고";
 
-  const t1 = Date.now();
-  assert.throws(() => parsePastedCompetition(redosDate), /인식할 수 있는 접수현황 행이 없습니다/);
-  assert.ok(Date.now() - t1 < 500, `redosDate took ${Date.now() - t1}ms`);
+  for (const payload of [dateRedos, dateRedosWeekday]) {
+    const start = Date.now();
+    assert.throws(() => parsePastedCompetition(payload), /인식할 수 있는 접수현황 행이 없습니다/);
+    assert.ok(Date.now() - start < 500, "normalizeDateCell ReDoS exceeded 500ms");
+  }
 
-  const t2 = Date.now();
-  const headerParsed = parsePastedCompetition(redosHeader);
-  assert.ok(Date.now() - t2 < 500, `redosHeader took ${Date.now() - t2}ms`);
-  assert.equal(headerParsed.items.length, 1);
-  assert.equal(headerParsed.items[0].insName, "강남구청");
+  for (const payload of [headerRedos, headerRedosEnd]) {
+    const start = Date.now();
+    const hRes = parsePastedCompetition(payload);
+    assert.equal(hRes.items.length, 1);
+    assert.equal(hRes.items[0].insName, "강남구청");
+    assert.ok(Date.now() - start < 500, "normalizeHeaderText ReDoS exceeded 500ms");
+  }
+
+  // Multi-byte UTF-8 > 512 KiB rejected even when UTF-16 length < 512 * 1024
+  assert.throws(() => parsePastedCompetition("가".repeat(180000)), /512KB/);
 });
 
 test("handles CSV mid-field quotes, UTF-8 BOM, zero vacancy, invalid dates, and bare 3/2/1/0 headers", () => {
@@ -334,9 +344,18 @@ test("rejects oversized CSV and TSV row (>5000) and column (>64) counts in linea
   const exactRowsTsv = "기관명\t소집일\t공석\t1지망\n" + "A\t2027-03-18\t1\t5\n".repeat(4999);
   assert.equal(parsePastedCompetition(exactRowsTsv).items.length, 4999);
 
+  // Quoted multiline CSV with >5000 physical lines but <=5000 logical rows is accepted
+  const multilineCsv = "기관명,소집일,공석,1지망\n" + '"강남\n구청",2027-03-18,1,5\n'.repeat(3000);
+  const mlStart = Date.now();
+  const mlParsed = parsePastedCompetition(multilineCsv);
+  assert.equal(mlParsed.items.length, 3000);
+  assert.equal(mlParsed.items[0].insName, "강남\n구청");
+  assert.ok(Date.now() - mlStart < 500, "multiline CSV parsing exceeded 500ms");
+
   // Oversized rows (>5000) and columns (>64) are rejected in linear time
   const cases = [
     ["csv_rows_5001", "기관명,소집일,공석,1지망\n" + "A,2027-03-18,1,5\n".repeat(5000), /5000행/],
+    ["csv_multiline_rows_5001", "기관명,소집일,공석,1지망\n" + '"A\nB",2027-03-18,1,5\n'.repeat(5000), /5000행/],
     ["tsv_rows_5001", "기관명\t소집일\t공석\t1지망\n" + "A\t2027-03-18\t1\t5\n".repeat(5000), /5000행/],
     ["csv_cols_65", "기관명,소집일,공석,1지망" + ",x".repeat(61) + "\nA,2027-03-18,1,5" + ",1".repeat(61), /64열/],
     ["tsv_cols_65", "기관명\t소집일\t공석\t1지망" + "\tx".repeat(61) + "\nA\t2027-03-18\t1\t5" + "\t1".repeat(61), /64열/],
