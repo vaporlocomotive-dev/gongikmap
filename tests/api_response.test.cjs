@@ -42,3 +42,42 @@ test("API requests preserve cancellation and explain connection failures", async
   await assert.rejects(requestJson("/api/sigungus"), error => error === abort);
   await assert.rejects(requestJson("/api/sigungus"), /서버에 연결할 수 없습니다/);
 });
+
+test("GET requests omit body and Content-Type and accept charset parameters", async (t) => {
+  t.mock.method(global, "fetch", async (path, options) => {
+    assert.equal(path, "/api/sigungus");
+    assert.equal(options.method, undefined);
+    assert.equal(options.headers, undefined);
+    assert.equal(options.body, undefined);
+    assert.equal(options.cache, "no-store");
+    assert.equal(options.redirect, "manual");
+    return new Response(JSON.stringify({items: [{code: 11680}]}), {
+      status: 200,
+      headers: {"Content-Type": "application/json; charset=utf-8"},
+    });
+  });
+  assert.deepEqual(await requestJson("/api/sigungus"), {items: [{code: 11680}]});
+});
+
+test("API requests reject non-object JSON, handle missing error fields, and preserve json() AbortError", async (t) => {
+  const abort = new DOMException("aborted during body read", "AbortError");
+  const responses = [
+    Response.json([]),
+    Response.json(null),
+    Response.json({}, {status: 500}),
+    Response.json({error: 123}, {status: 502}),
+    {
+      ok: true,
+      status: 200,
+      type: "basic",
+      headers: new Headers({"Content-Type": "application/json"}),
+      async json() { throw abort; },
+    },
+  ];
+  t.mock.method(global, "fetch", async () => responses.shift());
+  await assert.rejects(requestJson("/api/sigungus"), {message: "서버 응답을 읽을 수 없습니다 (HTTP 200)."});
+  await assert.rejects(requestJson("/api/sigungus"), {message: "서버 응답을 읽을 수 없습니다 (HTTP 200)."});
+  await assert.rejects(requestJson("/api/sigungus"), {message: "조회에 실패했습니다 (HTTP 500)."});
+  await assert.rejects(requestJson("/api/sigungus"), {message: "조회에 실패했습니다 (HTTP 502)."});
+  await assert.rejects(requestJson("/api/sigungus"), error => error === abort);
+});

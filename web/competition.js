@@ -45,7 +45,7 @@
   const MAX_PASTE_ITEMS = 5000;
   const MAX_HTML_TABLE_ROWS = MAX_PASTE_ROWS;
   const MAX_HTML_TABLE_COLS = MAX_PASTE_COLS;
-  const MAX_DATE_CELL_CHARS = 64;
+  const MAX_DATE_CELL_CHARS = 40;
   const MAX_COUNT_CELL_CHARS = 32;
   const MAX_HEADER_CELL_CHARS = 128;
 
@@ -120,13 +120,13 @@
     const rowRegex = /<tr\b[^<>]*>([\s\S]*?)(?:<\/\s*tr\b[^<>]*>|(?=<tr\b|<\/\s*(?:table|tbody|thead|tfoot)\b|$))/gi;
     const cellRegex = /<(t[hd])\b([^<>]*)>([\s\S]*?)(?:<\/\s*\1\b[^<>]*>|(?=<t[hd]\b|<\/?\s*tr\b|$))/gi;
     const rows = [];
-    const spans = new Array(MAX_HTML_TABLE_COLS).fill(null);
+    const spans = new Array(MAX_PASTE_COLS).fill(null);
     let rowMatch;
     let scannedRows = 0;
     let r = 0;
     while (
-      r < MAX_HTML_TABLE_ROWS &&
-      scannedRows < MAX_HTML_TABLE_ROWS * 2 &&
+      r < MAX_PASTE_ROWS &&
+      scannedRows < MAX_PASTE_ROWS * 2 &&
       (rowMatch = rowRegex.exec(cleaned)) !== null
     ) {
       scannedRows++;
@@ -138,7 +138,7 @@
       let cellMatch;
       let col = 0;
       const fillOccupied = () => {
-        while (col < MAX_HTML_TABLE_COLS && spans[col]) {
+        while (col < MAX_PASTE_COLS && spans[col]) {
           cells.push(spans[col].val);
           col++;
         }
@@ -147,7 +147,7 @@
       while ((cellMatch = cellRegex.exec(rowMatch[1])) !== null) {
         sawCell = true;
         fillOccupied();
-        if (col >= MAX_HTML_TABLE_COLS) break;
+        if (col >= MAX_PASTE_COLS) break;
         const tag = cellMatch[1].toLowerCase();
         const attrs = cellMatch[2] || "";
         const text = cleanHtmlCell(cellMatch[3] || "");
@@ -157,8 +157,8 @@
         const rowSpanMatch = /\browspan\s*=\s*["']?(\d+)/i.exec(attrs);
         const rawCspan = colMatch ? Math.min(32, Math.max(1, Number(colMatch[1]))) : 1;
         const rawRspan = rowSpanMatch ? Math.min(64, Math.max(1, Number(rowSpanMatch[1]))) : 1;
-        const cspan = Math.min(MAX_HTML_TABLE_COLS - col, rawCspan);
-        const rspan = Math.min(MAX_HTML_TABLE_ROWS - r, rawRspan);
+        const cspan = Math.min(MAX_PASTE_COLS - col, rawCspan);
+        const rspan = Math.min(MAX_PASTE_ROWS - r, rawRspan);
         for (let dc = 0; dc < cspan; dc++) {
           const val = dc === 0 ? text : "";
           cells.push(val);
@@ -168,7 +168,7 @@
       }
       if (sawCell) fillOccupied();
       if (cells.some(Boolean)) {
-        for (let c = 0; c < MAX_HTML_TABLE_COLS; c++) {
+        for (let c = 0; c < MAX_PASTE_COLS; c++) {
           if (spans[c] && --spans[c].left <= 0) spans[c] = null;
         }
         for (const [c, left, val] of pendingSpans) spans[c] = { left, val };
@@ -205,45 +205,49 @@
     let row = [];
     let field = "";
     let inQuotes = false;
-    const pushField = () => {
-      if (row.length < MAX_PASTE_COLS) row.push(field.trim());
-      field = "";
-    };
-    const pushRow = () => {
-      pushField();
-      if (row.some(Boolean)) {
-        if (rows.length >= MAX_PASTE_ROWS) {
-          throw new Error(`붙여넣은 표의 행이 너무 많습니다 (최대 ${MAX_PASTE_ROWS}행).`);
-        }
-        rows.push(row);
-      }
-      row = [];
-    };
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
       if (inQuotes) {
         if (ch === '"') {
           if (text[i + 1] === '"') {
-            if (row.length < MAX_PASTE_COLS) field += '"';
+            field += '"';
             i++;
           } else {
             inQuotes = false;
           }
-        } else if (row.length < MAX_PASTE_COLS) {
+        } else {
           field += ch;
         }
-      } else if (ch === '"') {
+      } else if (ch === '"' && field === "") {
         inQuotes = true;
       } else if (ch === ",") {
-        pushField();
+        if (row.length + 1 >= MAX_PASTE_COLS) {
+          throw new Error(`붙여넣은 표의 열 수가 너무 많습니다 (최대 ${MAX_PASTE_COLS}열).`);
+        }
+        row.push(field.trim());
+        field = "";
       } else if (ch === "\r" || ch === "\n") {
         if (ch === "\r" && text[i + 1] === "\n") i++;
-        pushRow();
-      } else if (row.length < MAX_PASTE_COLS) {
+        row.push(field.trim());
+        if (row.some(Boolean)) {
+          if (rows.length >= MAX_PASTE_ROWS) {
+            throw new Error(`붙여넣은 표의 행 수가 너무 많습니다 (최대 ${MAX_PASTE_ROWS}행).`);
+          }
+          rows.push(row);
+        }
+        row = [];
+        field = "";
+      } else {
         field += ch;
       }
     }
-    pushRow();
+    row.push(field.trim());
+    if (row.some(Boolean)) {
+      if (rows.length >= MAX_PASTE_ROWS) {
+        throw new Error(`붙여넣은 표의 행 수가 너무 많습니다 (최대 ${MAX_PASTE_ROWS}행).`);
+      }
+      rows.push(row);
+    }
     return rows;
   }
 
@@ -262,7 +266,7 @@
       const line = text.slice(start, end);
       if (line.trim() !== "") {
         if (lines.length >= MAX_PASTE_ROWS) {
-          throw new Error(`붙여넣은 표의 행이 너무 많습니다 (최대 ${MAX_PASTE_ROWS}행).`);
+          throw new Error(`붙여넣은 표의 행 수가 너무 많습니다 (최대 ${MAX_PASTE_ROWS}행).`);
         }
         if (!hasTab && line.includes("\t")) hasTab = true;
         lines.push(line);
@@ -271,10 +275,16 @@
       start = end + (text.charCodeAt(end) === 13 && text.charCodeAt(end + 1) === 10 ? 2 : 1);
     }
     if (hasTab) {
-      return lines.map((line) => line.split("\t", MAX_PASTE_COLS).map((cell) => {
-        const t = cell.trim();
-        return t.length >= 2 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/""/g, '"').trim() : t;
-      }));
+      return lines.map((line) => {
+        const parts = line.split("\t", MAX_PASTE_COLS + 1);
+        if (parts.length > MAX_PASTE_COLS) {
+          throw new Error(`붙여넣은 표의 열 수가 너무 많습니다 (최대 ${MAX_PASTE_COLS}열).`);
+        }
+        return parts.map((cell) => {
+          const t = cell.trim();
+          return t.length >= 2 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/""/g, '"').trim() : t;
+        });
+      });
     }
     return parseCsvRows(text);
   }
@@ -332,7 +342,9 @@
   }
 
   function matchHeaderColumn(cell) {
-    const h = normalizeHeaderText(cell);
+    const raw = String(cell ?? "");
+    if (raw.length > 120) return null;
+    const h = normalizeHeaderText(raw);
     if (!h) return null;
     if (["복무기관명", "복무기관", "기관명", "기관"].includes(h)) return "insName";
     if (["소집일자", "소집일", "입영일자", "입영일", "소집예정일"].includes(h)) return "startDate";
@@ -732,7 +744,7 @@
       byId(b.getAttribute("aria-controls")).hidden = !active;
       document.body.classList.toggle(b.id.replace("-tab", "-active"), active);
     }
-    const hints = {"competition-tab": "distance-hint", "zone-tab": "zone-address-hint", "portfolio-tab": "portfolio-address-hint"};
+    const hints = Object.assign(Object.create(null), {"competition-tab": "distance-hint", "zone-tab": "zone-address-hint", "portfolio-tab": "portfolio-address-hint"});
     address.required = tabId === "commute-tab" || tabId === "zone-tab";
     address.setAttribute("aria-describedby", ["privacy-hint", hints[tabId]].filter(Boolean).join(" "));
     if (tabId === "commute-tab") window.gongikCommute?.onSelect?.();
@@ -744,8 +756,9 @@
   tabs.forEach((tab, i) => {
     tab.addEventListener("click", () => selectTabById(tab.id));
     tab.addEventListener("keydown", event => {
-      const next = {Home: 0, End: tabs.length - 1, ArrowLeft: (i + tabs.length - 1) % tabs.length,
-        ArrowRight: (i + 1) % tabs.length}[event.key];
+      const keyMap = Object.assign(Object.create(null), {Home: 0, End: tabs.length - 1, ArrowLeft: (i + tabs.length - 1) % tabs.length,
+        ArrowRight: (i + 1) % tabs.length});
+      const next = keyMap[event.key];
       if (next == null) return;
       event.preventDefault();
       tabs[next].focus();
@@ -756,11 +769,14 @@
   function clearPasteMode({clearInput = false} = {}) {
     pasteCatalogRequest?.abort();
     pasteCatalogRequest = null;
+    if (!pending) panel.setAttribute("aria-busy", "false");
     pastedItems = null;
     byId("comp-paste-clear").hidden = true;
     byId("comp-paste-error").classList.add("hidden");
     byId("comp-paste-error").textContent = "";
-    byId("comp-status").className = "";
+    const status = byId("comp-status");
+    status.setAttribute("role", "status");
+    status.className = "";
     if (clearInput) byId("comp-paste-input").value = "";
   }
 
@@ -850,36 +866,33 @@
     const errBox = byId("comp-paste-error");
     const sigungu = district.value;
     const originText = address.value.trim();
-    if (!sigungu) {
+    const finishFast = () => {
       pasteCatalogRequest?.abort();
       pasteCatalogRequest = null;
+      if (!pending) panel.setAttribute("aria-busy", "false");
       errBox.textContent = "";
       errBox.classList.add("hidden");
       applyPastedView();
+    };
+    if (!sigungu) {
+      finishFast();
       return;
     }
     const existing = currentPublicCatalog();
     if (!originText) {
       mergeCatalogEntries(sigungu, [], "", false);
       if (existing?.fullCatalogLoaded) {
-        pasteCatalogRequest?.abort();
-        pasteCatalogRequest = null;
-        errBox.textContent = "";
-        errBox.classList.add("hidden");
-        applyPastedView();
+        finishFast();
         return;
       }
     } else if (existing && existing.fullCatalogLoaded && existing.fullDistanceOrigin === originText) {
-      pasteCatalogRequest?.abort();
-      pasteCatalogRequest = null;
-      errBox.textContent = "";
-      errBox.classList.add("hidden");
-      applyPastedView();
+      finishFast();
       return;
     }
     pasteCatalogRequest?.abort();
     const req = new AbortController();
     pasteCatalogRequest = req;
+    panel.setAttribute("aria-busy", "true");
     try {
       const data = await requestJson("/api/institution-catalog", {
         signal: req.signal,
@@ -893,10 +906,21 @@
     } catch (err) {
       if (req.signal.aborted || !pastedItems) return;
       applyPastedView();
-      errBox.textContent = (originText ? "공개 기관 거리 보강 실패: " : "공개 기관 목록 보강 실패: ") + err.message;
+      const msg = (originText ? "공개 기관 거리 보강 실패: " : "공개 기관 목록 보강 실패: ") + err.message;
+      errBox.textContent = msg;
       errBox.classList.remove("hidden");
+      const box = byId("comp-paste-box");
+      if (box && !box.open) {
+        const status = byId("comp-status");
+        status.setAttribute("role", "alert");
+        status.className = "banner banner-error";
+        status.textContent = msg;
+      }
     } finally {
-      if (pasteCatalogRequest === req) pasteCatalogRequest = null;
+      if (pasteCatalogRequest === req) {
+        pasteCatalogRequest = null;
+        if (!pending) panel.setAttribute("aria-busy", "false");
+      }
     }
   }
 
@@ -938,9 +962,9 @@
     const originText = address.value.trim();
     const enriched = pastedItems.map((raw) => {
       const item = { ...raw, serviceFields: raw.serviceFields.slice(), restrictions: raw.restrictions.slice() };
-      const match = (item.institutionCode > 0 && catalog?.byCode.get(item.institutionCode))
-        || catalog?.byName.get(normalizeInstitutionName(item.insName))
-        || null;
+      const match = item.institutionCode > 0
+        ? (catalog?.byCode.get(item.institutionCode) || null)
+        : (catalog?.byName.get(normalizeInstitutionName(item.insName)) || null);
       if (match) {
         if (!item.institutionCode && match.institutionCode) item.institutionCode = match.institutionCode;
         item.matchedPublicCatalog = item.institutionCode > 0;
@@ -1021,6 +1045,7 @@
     calendar.render(monthVacancy, availableServiceFields);
     renderSummary(summary);
     renderRows();
+    status.setAttribute("role", "status");
     status.className = "banner banner-info";
     status.textContent = "붙여넣은 실시간 접수현황 " + pastedItems.length + "건을 브라우저에서 분석 중입니다 (서버·외부 전송 및 저장 없음).";
     byId("comp-results").hidden = false;
@@ -1029,11 +1054,12 @@
   async function loadCompetition(force = false) {
     if (panel.hidden) return;
     if (pastedItems && !force) {
-      applyPastedView();
+      refreshPastedCatalog();
       return;
     }
     const sigungu = byId("sigungu-select").value;
     const status = byId("comp-status");
+    status.setAttribute("role", "status");
     status.className = "";
     if (!sigungu) {
       status.textContent = "경쟁률을 조회할 시·군·구를 선택해 주세요.";
@@ -1055,6 +1081,7 @@
     report = null;
     byId("comp-results").hidden = true;
     byId("comp-summary").hidden = true;
+    panel.setAttribute("aria-busy", "true");
     status.textContent = params.has("address") ? "경쟁률과 직선거리를 조회하고 있습니다…" : "경쟁률을 조회하고 있습니다…";
     try {
       const data = await requestJson("/api/competition", {signal: request.signal, body: Object.fromEntries(params)});
@@ -1067,18 +1094,23 @@
       calendar.render(data.monthVacancy, data.availableServiceFields);
       renderSummary(data.summary);
       renderRows();
+      status.setAttribute("role", "status");
       status.textContent = "";
       byId("comp-results").hidden = false;
     } catch (err) {
       if (request.signal.aborted || pastedItems) return;
       queryKey = "";
+      status.setAttribute("role", "alert");
       status.textContent = "조회 실패 · 다시 시도 (" + err.message + ") ";
       const retry = element("button", "다시 시도", "secondary-action");
       retry.type = "button";
       retry.onclick = () => loadCompetition(true);
       status.append(retry);
     } finally {
-      if (pending === request) pending = null;
+      if (pending === request) {
+        pending = null;
+        if (!pasteCatalogRequest) panel.setAttribute("aria-busy", "false");
+      }
     }
   }
 
@@ -1118,7 +1150,7 @@
     list.replaceChildren();
     const metrics = [
       ["조건 부합 / 전체 소집일", s.eligibleSlots + " / " + s.totalSlots, "필터 제외 " + s.filteredOut + "건"],
-      ["마지막 조회 시각:", fetchedTime()],
+      ["마지막 조회 시각", fetchedTime()],
       ["총 정원", s.totalVacancy + "명"],
       ["1지망 지원", s.totalFirstChoice + "명"],
       ["평균 1지망 경쟁률", s.totalVacancy ? rateText(s.avgFirstChoiceRate) : "—", "1지망 지원자 합계 ÷ 정원 합계"],
@@ -1273,21 +1305,25 @@
       if (item.seonBokMuYn === "Y") name.append(element("span", "선복무", "type-pill"));
       if (item.jeonGongApplicants > 0) name.append(element("span", "전공 " + item.jeonGongApplicants + "명 (합계 별도)", "type-pill"));
       if (!item.isPasted || (item.matchedPublicCatalog && item.institutionCode > 0)) {
-        const commute = element("button", "통근·경로 확인", "secondary-action");
-        commute.type = "button";
-        commute.onclick = () => {
-          if (address.value.trim()) {
-            window.gongikZoneMap.openRouteDetail({address: address.value.trim(), sigungu: Number(district.value),
-              code: item.institutionCode, name: item.name || item.insName,
-              instAddress: item.isPasted ? undefined : item.address, workplaceNote: item.workplaceNote});
-            return;
-          }
-          window.gongikTabs.selectTabById("commute-tab");
-          byId("error-banner").textContent = "통근 경로를 확인하려면 출발지를 입력해 주세요.";
-          byId("error-banner").classList.remove("hidden");
-          address.focus();
-        };
-        name.append(commute, window.gongikPortfolio.bookmarkButton({institutionCode: item.institutionCode,
+        if (item.institutionCode > 0 || (!item.isPasted && item.address)) {
+          const commute = element("button", "통근·경로 확인", "secondary-action");
+          commute.type = "button";
+          commute.setAttribute("aria-haspopup", "dialog");
+          commute.onclick = () => {
+            if (address.value.trim()) {
+              window.gongikZoneMap.openRouteDetail({address: address.value.trim(), sigungu: Number(district.value),
+                code: item.institutionCode || undefined, name: item.name || item.insName,
+                instAddress: item.isPasted ? undefined : item.address, workplaceNote: item.workplaceNote});
+              return;
+            }
+            window.gongikTabs.selectTabById("commute-tab");
+            byId("error-banner").textContent = "통근 경로를 확인하려면 출발지를 입력해 주세요.";
+            byId("error-banner").classList.remove("hidden");
+            address.focus();
+          };
+          name.append(commute);
+        }
+        name.append(window.gongikPortfolio.bookmarkButton({institutionCode: item.institutionCode,
           sigunguCode: Number(request.get("sigungu")), name: item.insName, type: item.insType}));
       } else {
         name.append(element("span", "붙여넣기 전용 (공개 기관 매칭 시 경로·찜 가능)", "inst-meta"));
@@ -1364,6 +1400,7 @@
     status.setAttribute("role", "status");
     content.replaceChildren(status);
     button?.setAttribute("aria-expanded", "true");
+    dialog.setAttribute("aria-busy", "true");
     if (!dialog.open) {
       button?.focus?.();
       dialog.showModal();
@@ -1380,11 +1417,17 @@
           r.vacancy ? rateText(r.firstChoiceRate) : "정원 없음", r.vacancy ? rateText(r.secondChoiceRate) : "정원 없음"])));
     } catch (err) {
       if (!request.signal.aborted) {
+        status.setAttribute("role", "alert");
         status.textContent = err.message;
         const retry = element("button", "다시 시도", "secondary-action");
         retry.type = "button";
         retry.addEventListener("click", () => openHistory(code, button, displayName));
         content.append(retry);
+      }
+    } finally {
+      if (historyRequest === request) {
+        historyRequest = null;
+        dialog.setAttribute("aria-busy", "false");
       }
     }
   }
@@ -1395,6 +1438,7 @@
       const parsed = parsePastedCompetition(byId("comp-paste-input").value);
       pending?.abort();
       pending = null;
+      panel.setAttribute("aria-busy", "false");
       pastedItems = parsed.items;
       errBox.textContent = "";
       errBox.classList.add("hidden");
@@ -1422,6 +1466,7 @@
   dialog.addEventListener("close", () => {
     if (historyRequest) historyRequest.abort();
     historyRequest = null;
+    dialog.setAttribute("aria-busy", "false");
     if (lastHistoryButton) {
       lastHistoryButton.setAttribute("aria-expanded", "false");
       if (document.contains(lastHistoryButton)) lastHistoryButton.focus();

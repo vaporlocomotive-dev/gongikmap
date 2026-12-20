@@ -204,7 +204,10 @@ async fn dispatch(
     let raw_url = request
         .uri()
         .path_and_query()
-        .map_or("/", |value| value.as_str());
+        .map_or("", |value| value.as_str());
+    if !raw_url.starts_with('/') {
+        return Ok(error(StatusCode::FORBIDDEN));
+    }
     if crate::is_request_target_too_long(raw_url) {
         return Ok(error(StatusCode::URI_TOO_LONG));
     }
@@ -217,7 +220,12 @@ async fn dispatch(
         return Ok(error(StatusCode::FORBIDDEN));
     }
     if !crate::is_method_allowed(request.method(), path) {
-        return Ok(error(StatusCode::METHOD_NOT_ALLOWED));
+        let mut resp = error(StatusCode::METHOD_NOT_ALLOWED);
+        resp.headers_mut().insert(
+            hyper::header::ALLOW,
+            hyper::header::HeaderValue::from_static(crate::allowed_methods_header(path)),
+        );
+        return Ok(resp);
     }
     if *request.method() == Method::GET && declared_content_length > 0 {
         return Ok(error(StatusCode::BAD_REQUEST));

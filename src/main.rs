@@ -133,6 +133,22 @@ pub(crate) fn is_api_path(path: &str) -> bool {
     path == "/api" || path.starts_with("/api/")
 }
 
+pub(crate) fn allowed_methods_header(path: &str) -> &'static str {
+    if matches!(
+        path,
+        "/api/search" | "/api/commute-zone" | "/api/route-detail"
+    ) {
+        "POST"
+    } else if matches!(
+        path,
+        "/api/competition" | "/api/institution-catalog" | "/api/portfolio" | "/api/compare"
+    ) {
+        "GET, POST"
+    } else {
+        "GET"
+    }
+}
+
 pub(crate) fn is_method_allowed(method: &Method, path: &str) -> bool {
     let post_only = matches!(
         path,
@@ -208,15 +224,11 @@ pub(crate) fn validate_api_origin_policy(
         .iter()
         .filter(|h| h.field.as_str().eq_ignore_ascii_case("Sec-Fetch-Site"))
         .map(|h| h.value.to_str().unwrap_or(""));
-    let mut has_same_site = false;
-    if let Some(value) = fetch_sites.next() {
-        if fetch_sites.next().is_some() || !matches!(value, "same-origin" | "none") {
-            return false;
-        }
-        if value == "same-origin" {
-            has_same_site = true;
-        }
+    let site = fetch_sites.next();
+    if fetch_sites.next().is_some() || site.is_some_and(|v| !matches!(v, "same-origin" | "none")) {
+        return false;
     }
+    let has_same_site = site == Some("same-origin");
 
     let bare_port80 = validated_host.strip_suffix(":80");
     let matches_expected = |value: &str, suffix_ok: bool| {
@@ -281,6 +293,22 @@ fn handle_request(request: Request<Vec<u8>>, backend: &Backend, port: u16) -> Re
     handle_request_with_policy(request, backend, port, false)
 }
 
+fn parse_positive_u32(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 10 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u32>().ok().filter(|v| *v > 0)
+}
+
+fn parse_positive_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 20 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|v| *v > 0)
+}
+
 pub(crate) fn handle_request_with_policy(
     request: Request<Vec<u8>>,
     backend: &Backend,
@@ -298,7 +326,10 @@ pub(crate) fn handle_request_with_policy(
     let raw_url = request
         .uri()
         .path_and_query()
-        .map_or("/", |value| value.as_str());
+        .map_or("", |value| value.as_str());
+    if !raw_url.starts_with('/') {
+        return build_json_response(403, &json!({ "error": "Forbidden" }));
+    }
     if is_request_target_too_long(raw_url) {
         return build_json_response(414, &json!({ "error": "URI too long" }));
     }
@@ -314,7 +345,9 @@ pub(crate) fn handle_request_with_policy(
         return build_json_response(403, &json!({ "error": "Forbidden" }));
     }
     if !is_method_allowed(request.method(), path) {
-        return build_json_response(405, &json!({"error":"Method not allowed"}));
+        let mut resp = build_json_response(405, &json!({"error":"Method not allowed"}));
+        add_header(&mut resp, "Allow", allowed_methods_header(path));
+        return resp;
     }
     if *request.method() == Method::GET && !request.body().is_empty() {
         return build_json_response(400, &json!({ "error": "잘못된 요청입니다." }));
@@ -356,12 +389,7 @@ pub(crate) fn handle_request_with_policy(
         ),
         "/api/competition" => respond_result(competition::competition(backend, &params)),
         "/api/institution-catalog" => {
-            let Some(sigungu_code) = params
-                .get("sigungu")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|v| *v > 0)
+            let Some(sigungu_code) = params.get("sigungu").and_then(|s| parse_positive_u32(s))
             else {
                 return build_json_response(
                     400,
@@ -379,16 +407,7 @@ pub(crate) fn handle_request_with_policy(
                 .and_then(|s| {
                     s.split(',')
                         .take(81)
-                        .map(|v| {
-                            let t = v.trim();
-                            if t.is_empty()
-                                || t.len() > 20
-                                || !t.bytes().all(|b| b.is_ascii_digit())
-                            {
-                                return None;
-                            }
-                            t.parse::<u64>().ok().filter(|c| *c > 0)
-                        })
+                        .map(parse_positive_u64)
                         .collect::<Option<Vec<_>>>()
                 })
                 .filter(|v| (1..=80).contains(&v.len()))
@@ -420,13 +439,8 @@ pub(crate) fn handle_request_with_policy(
                 );
             };
 
-            let sigungu = params
-                .get("sigungu")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|v| *v > 0);
-            let Some(sigungu_code) = sigungu else {
+            let Some(sigungu_code) = params.get("sigungu").and_then(|s| parse_positive_u32(s))
+            else {
                 return build_json_response(
                     400,
                     &json!({ "error": "유효한 sigungu 코드가 필요합니다." }),
@@ -691,6 +705,7 @@ fn build_static_response(embedded: &'static [u8], content_type: &str) -> Respons
 fn build_favicon_response() -> Response<Vec<u8>> {
     let mut resp = Response::new(Vec::new());
     *resp.status_mut() = StatusCode::NO_CONTENT;
+    add_header(&mut resp, "Cache-Control", "no-cache");
     apply_common_headers(&mut resp, NON_HTML_CSP);
     resp
 }
@@ -1011,6 +1026,10 @@ mod tests {
 
         let fav = build_favicon_response();
         assert_eq!(fav.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            header_value(fav.headers(), "Cache-Control"),
+            Some("no-cache")
+        );
         assert_eq!(
             header_value(fav.headers(), "X-Content-Type-Options"),
             Some("nosniff")
@@ -1430,5 +1449,202 @@ mod tests {
         assert_eq!(parse_bool_env("FLAG", Some("1")), Ok(true));
         assert_eq!(parse_bool_env("FLAG", Some(" True ")), Ok(true));
         assert!(parse_bool_env("REQUIRE_SAME_ORIGIN", Some("yes")).is_err());
+    }
+
+    #[test]
+    fn hardening_guards_duplicate_fetch_site_allow_header_strict_digits_and_favicon_cache() {
+        assert!(!validate_api_origin_policy(
+            &[
+                hdr("Sec-Fetch-Site", "same-origin"),
+                hdr("Sec-Fetch-Site", "same-origin"),
+            ],
+            "127.0.0.1:8770",
+            false
+        ));
+        assert!(!validate_api_origin_policy(
+            &[
+                hdr("Sec-Fetch-Site", "same-origin"),
+                hdr("Sec-Fetch-Site", "none"),
+            ],
+            "127.0.0.1:8770",
+            true
+        ));
+
+        let backend = Backend::new(KakaoKey::from_option(None));
+
+        // Duplicate Sec-Fetch-Site rejected with 403
+        let dup_site_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/sigungus")
+            .header("Host", "127.0.0.1:8770")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Site", "same-origin")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_request(dup_site_req, &backend, 8770).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // /api/search rejects sigungu=0 and leading '+' sigungu
+        for body in [
+            br#"{"address":"x","sigungu":0}"#.as_slice(),
+            br#"{"address":"x","sigungu":"+11680"}"#.as_slice(),
+        ] {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/search")
+                .header("Host", "127.0.0.1:8770")
+                .header("Content-Type", "application/json")
+                .body(body.to_vec())
+                .unwrap();
+            let resp = handle_request(req, &backend, 8770);
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                String::from_utf8_lossy(resp.body()).contains("유효한 sigungu 코드가 필요합니다.")
+            );
+        }
+
+        // /api/service-fields rejects leading '+' codes
+        let fields_plus = Request::builder()
+            .method(Method::GET)
+            .uri("/api/service-fields?codes=%2B12345")
+            .header("Host", "127.0.0.1:8770")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_request(fields_plus, &backend, 8770).status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // 405 on POST-only route includes Allow: POST
+        let method_post_only = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/search")
+            .header("Host", "127.0.0.1:8770")
+            .body(Vec::new())
+            .unwrap();
+        let resp_post_only = handle_request(method_post_only, &backend, 8770);
+        assert_eq!(resp_post_only.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            header_value(resp_post_only.headers(), "allow"),
+            Some("POST")
+        );
+        assert_eq!(
+            header_value(resp_post_only.headers(), "x-content-type-options"),
+            Some("nosniff")
+        );
+
+        // 405 on GET+POST route includes Allow: GET, POST
+        let method_get_post = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/competition")
+            .header("Host", "127.0.0.1:8770")
+            .body(Vec::new())
+            .unwrap();
+        let resp_get_post = handle_request(method_get_post, &backend, 8770);
+        assert_eq!(resp_get_post.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            header_value(resp_get_post.headers(), "allow"),
+            Some("GET, POST")
+        );
+
+        // 405 on GET-only route includes Allow: GET
+        let method_get_only = Request::builder()
+            .method(Method::POST)
+            .uri("/api/sigungus")
+            .header("Host", "127.0.0.1:8770")
+            .header("Content-Type", "application/json")
+            .body(b"{}".to_vec())
+            .unwrap();
+        let resp_get_only = handle_request(method_get_only, &backend, 8770);
+        assert_eq!(resp_get_only.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(header_value(resp_get_only.headers(), "allow"), Some("GET"));
+
+        // /favicon.ico includes Cache-Control: no-cache and security headers
+        let favicon = Request::builder()
+            .method(Method::GET)
+            .uri("/favicon.ico")
+            .header("Host", "127.0.0.1:8770")
+            .body(Vec::new())
+            .unwrap();
+        let resp_favicon = handle_request(favicon, &backend, 8770);
+        assert_eq!(resp_favicon.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            header_value(resp_favicon.headers(), "cache-control"),
+            Some("no-cache")
+        );
+        assert_eq!(
+            header_value(resp_favicon.headers(), "content-security-policy"),
+            Some(NON_HTML_CSP)
+        );
+    }
+
+    #[test]
+    fn non_origin_form_target_and_bare_api_origin_enforcement() {
+        let backend = Backend::new(KakaoKey::from_option(None));
+
+        for target in ["http://evil.example/api/sigungus", "*"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(target)
+                .header("Host", "127.0.0.1:8770")
+                .body(Vec::new())
+                .unwrap();
+            let resp = handle_request(req, &backend, 8770);
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{target}");
+            assert_eq!(
+                String::from_utf8_lossy(resp.body()),
+                r#"{"error":"Forbidden"}"#
+            );
+        }
+
+        let bare_bad_origin = Request::builder()
+            .method(Method::GET)
+            .uri("/api")
+            .header("Host", "127.0.0.1:8770")
+            .header("Origin", "http://evil.example")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_request(bare_bad_origin, &backend, 8770).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let bare_cross_site = Request::builder()
+            .method(Method::GET)
+            .uri("/api")
+            .header("Host", "127.0.0.1:8770")
+            .header("Sec-Fetch-Site", "cross-site")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_request(bare_cross_site, &backend, 8770).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let bare_query_bad_origin = Request::builder()
+            .method(Method::GET)
+            .uri("/api?x=1")
+            .header("Host", "127.0.0.1:8770")
+            .header("Origin", "http://evil.example")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_request(bare_query_bad_origin, &backend, 8770).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let bare_valid = Request::builder()
+            .method(Method::GET)
+            .uri("/api")
+            .header("Host", "127.0.0.1:8770")
+            .header("Origin", "http://127.0.0.1:8770")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_request(bare_valid, &backend, 8770).status(),
+            StatusCode::NOT_FOUND
+        );
     }
 }

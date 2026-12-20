@@ -30,6 +30,10 @@ pub(crate) const MAX_SERVICE_FIELD_BYTES: usize = 128;
 const MAX_FILTER_RAW_BYTES: usize = 256;
 const MAX_FILTER_TOKENS: usize = 16;
 const MAX_GEOCODE_CACHE_ENTRIES: usize = 4_096;
+const GEOCODE_MISS_TTL: Duration = Duration::from_secs(300);
+const GEOCODE_HIT_TTL: Duration = Duration::from_secs(24 * 3600);
+const YEAR_PLANS_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const MAX_YEAR_PLANS_CACHE_ENTRIES: usize = 2_048;
 
 pub const TRANSIT_REASON_KEY_MISSING: &str = "transit_key_missing";
 pub const KAKAO_KEY_MISSING_REASON: &str = "kakao_key_missing";
@@ -163,6 +167,13 @@ fn read_secret_file_checked(path: &std::path::Path) -> Result<Option<String>, &'
         .map_err(|_| "warning: ignoring secrets.env: file metadata check failed")?;
     if !metadata.is_file() {
         return Err("warning: ignoring non-regular secrets.env path");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (metadata.dev(), metadata.ino()) != (lmeta.dev(), lmeta.ino()) {
+            return Err("warning: ignoring non-regular secrets.env path");
+        }
     }
     check_secret_file_unix_security(&metadata)?;
     if metadata.len() > MAX_SECRETS_FILE_BYTES {
@@ -661,7 +672,6 @@ pub struct DistrictName {
 
 #[derive(Debug, Deserialize)]
 struct KakaoAddressResponse {
-    #[serde(default)]
     documents: Vec<KakaoAddressDoc>,
 }
 
@@ -681,7 +691,6 @@ struct KakaoAddressDetail {
 
 #[derive(Debug, Deserialize)]
 struct CarDirectionsResponse {
-    #[serde(default)]
     routes: Vec<CarDirectionsRoute>,
 }
 
@@ -722,9 +731,33 @@ struct PublicTrafficProps {
     fare: Option<PublicTrafficFare>,
 }
 
+fn deserialize_opt_numeric_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Some(i))
+            } else if let Some(u) = n.as_u64() {
+                Ok(Some(i64::try_from(u).unwrap_or(i64::MAX)))
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                Ok(Some(f.round() as i64))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Err(serde::de::Error::custom("expected numeric fare value")),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct PublicTrafficFare {
+    #[serde(default, deserialize_with = "deserialize_opt_numeric_i64")]
     value: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_opt_numeric_i64")]
     min: Option<i64>,
 }
 
@@ -772,7 +805,7 @@ fn insert_timed<K: std::hash::Hash + Eq + Clone, V>(
 }
 
 pub struct Backend {
-    year_plans_memo: Mutex<HashMap<u64, Vec<YearPlanEntry>>>,
+    year_plans_memo: Mutex<HashMap<u64, (Instant, Vec<YearPlanEntry>)>>,
     route_memo: Mutex<HashMap<QuantizedRouteKey, (Instant, CachedRouteEntry)>>,
     agent: ureq::Agent,
     kakao_key: KakaoKey,
@@ -880,13 +913,23 @@ fn extract_office_codes(offices: GongikmoaOfficesPage) -> Result<Vec<String>, St
     Ok(office_codes)
 }
 
-fn cache_geocode(
+fn is_geocode_entry_fresh_at(at: Instant, now: Instant, point: &Option<GeocodedPoint>) -> bool {
+    let ttl = if point.is_some() {
+        GEOCODE_HIT_TTL
+    } else {
+        GEOCODE_MISS_TTL
+    };
+    now.saturating_duration_since(at) < ttl
+}
+
+fn cache_geocode_at(
     memo: &mut HashMap<String, (Instant, Option<GeocodedPoint>)>,
     key: String,
     value: Option<GeocodedPoint>,
+    now: Instant,
 ) {
     if memo.len() >= MAX_GEOCODE_CACHE_ENTRIES && !memo.contains_key(&key) {
-        memo.retain(|_, (at, pt)| pt.is_some() || at.elapsed() < Duration::from_secs(300));
+        memo.retain(|_, (at, pt)| is_geocode_entry_fresh_at(*at, now, pt));
         if memo.len() >= MAX_GEOCODE_CACHE_ENTRIES {
             if let Some(oldest) = memo
                 .iter()
@@ -897,7 +940,15 @@ fn cache_geocode(
             }
         }
     }
-    memo.insert(key, (Instant::now(), value));
+    memo.insert(key, (now, value));
+}
+
+fn cache_geocode(
+    memo: &mut HashMap<String, (Instant, Option<GeocodedPoint>)>,
+    key: String,
+    value: Option<GeocodedPoint>,
+) {
+    cache_geocode_at(memo, key, value, Instant::now());
 }
 
 fn geocode_target(has_kakao_key: bool, encoded_query: &str) -> Result<String, &'static str> {
@@ -924,7 +975,39 @@ pub(crate) fn geocode_origin_error(err: String, upstream_prefix: &str) -> Search
     }
 }
 
+pub(crate) fn is_allowed_kakao_auth_url(url: &str) -> bool {
+    if url.bytes().any(|b| b == b'#' || b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Ok(uri) = url.parse::<hyper::Uri>() else {
+        return false;
+    };
+    uri.scheme_str() == Some("https")
+        && uri.authority().is_some_and(|authority| {
+            matches!(
+                (authority.as_str(), uri.path()),
+                (
+                    "dapi.kakao.com",
+                    "/v2/local/search/address.json" | "/v2/routing/publictraffic"
+                ) | ("apis-navi.kakaomobility.com", "/v1/directions")
+            )
+        })
+}
+
 fn get_text_with_retry_agent(
+    agent: &ureq::Agent,
+    url: &str,
+    kakao_key: Option<&str>,
+) -> Result<String, ureq::Error> {
+    if kakao_key.is_some() && !is_allowed_kakao_auth_url(url) {
+        return Err(ureq::Error::BadUri(
+            "kakao auth is only allowed for official kakao endpoints".into(),
+        ));
+    }
+    get_text_with_retry_agent_raw(agent, url, kakao_key)
+}
+
+fn get_text_with_retry_agent_raw(
     agent: &ureq::Agent,
     url: &str,
     kakao_key: Option<&str>,
@@ -1050,22 +1133,6 @@ pub(crate) fn parallel_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R +
     })
 }
 
-fn is_allowed_kakao_auth_url(url: &str) -> bool {
-    let Ok(uri) = url.parse::<hyper::Uri>() else {
-        return false;
-    };
-    uri.scheme_str() == Some("https")
-        && uri.authority().is_some_and(|authority| {
-            matches!(
-                (authority.as_str(), uri.path()),
-                (
-                    "dapi.kakao.com",
-                    "/v2/local/search/address.json" | "/v2/routing/publictraffic"
-                ) | ("apis-navi.kakaomobility.com", "/v1/directions")
-            )
-        })
-}
-
 impl Backend {
     pub fn new(kakao_key: KakaoKey) -> Self {
         let config = ureq::Agent::config_builder()
@@ -1149,6 +1216,10 @@ impl Backend {
             }
         }
 
+        if items.is_empty() {
+            return Err("sigungus response empty".into());
+        }
+
         items.sort_by(|a, b| {
             region_sort_rank(&a.region)
                 .cmp(&region_sort_rank(&b.region))
@@ -1228,9 +1299,13 @@ impl Backend {
     }
 
     pub(crate) fn cached_geocode(&self, address: &str) -> Option<Option<GeocodedPoint>> {
+        self.cached_geocode_at(address, Instant::now())
+    }
+
+    fn cached_geocode_at(&self, address: &str, now: Instant) -> Option<Option<GeocodedPoint>> {
         lock(&self.geocode_memo)
             .get(address)
-            .filter(|(at, point)| point.is_some() || at.elapsed() < Duration::from_secs(300))
+            .filter(|(at, point)| is_geocode_entry_fresh_at(*at, now, point))
             .map(|(_, point)| point.clone())
     }
 
@@ -1283,9 +1358,20 @@ impl Backend {
         parse_kakao_address_response(&body, validated)
     }
 
+    fn cached_year_plans_at(&self, code: u64, now: Instant) -> Option<Vec<YearPlanEntry>> {
+        lock(&self.year_plans_memo)
+            .get(&code)
+            .filter(|(at, _)| now.saturating_duration_since(*at) < YEAR_PLANS_CACHE_TTL)
+            .map(|(_, plans)| plans.clone())
+    }
+
+    fn cached_year_plans(&self, code: u64) -> Option<Vec<YearPlanEntry>> {
+        self.cached_year_plans_at(code, Instant::now())
+    }
+
     pub(crate) fn fetch_year_plans_cached(&self, code: u64) -> Result<Vec<YearPlanEntry>, String> {
-        if let Some(plans) = lock(&self.year_plans_memo).get(&code) {
-            return Ok(plans.clone());
+        if let Some(plans) = self.cached_year_plans(code) {
+            return Ok(plans);
         }
         let body = self.get_text_with_retry(
             &format!("https://apiv2.gongikmoa.com/gov/mob/year-plans/{code}"),
@@ -1294,13 +1380,12 @@ impl Backend {
         let mut plans: Vec<YearPlanEntry> =
             serde_json::from_str(&body).map_err(|e| e.to_string())?;
         plans.sort_by_key(|p| std::cmp::Reverse(p.year));
-        let mut memo = lock(&self.year_plans_memo);
-        if memo.len() >= 2048 && !memo.contains_key(&code) {
-            if let Some(k) = memo.keys().next().copied() {
-                memo.remove(&k);
-            }
-        }
-        memo.insert(code, plans.clone());
+        insert_timed(
+            &mut lock(&self.year_plans_memo),
+            code,
+            plans.clone(),
+            MAX_YEAR_PLANS_CACHE_ENTRIES,
+        );
         Ok(plans)
     }
 
@@ -1326,7 +1411,10 @@ impl Backend {
         {
             let memo = lock(&self.year_plans_memo);
             distinct.retain(|code| {
-                if let Some(plans) = memo.get(code) {
+                if let Some((_, plans)) = memo
+                    .get(code)
+                    .filter(|(at, _)| at.elapsed() < YEAR_PLANS_CACHE_TTL)
+                {
                     result.insert(*code, names(plans));
                     false
                 } else {
@@ -1541,16 +1629,18 @@ impl Backend {
                 .iter()
                 .filter(|i| i.institution_code > 0)
                 .filter_map(|i| {
-                    memo.get(&i.institution_code).map(|plans| {
-                        let mut fields = Vec::new();
-                        for plan in plans {
-                            let name = plan.service_field_name.trim();
-                            if !name.is_empty() && !fields.iter().any(|s| s == name) {
-                                fields.push(name.to_owned());
+                    memo.get(&i.institution_code)
+                        .filter(|(at, _)| at.elapsed() < YEAR_PLANS_CACHE_TTL)
+                        .map(|(_, plans)| {
+                            let mut fields = Vec::new();
+                            for plan in plans {
+                                let name = plan.service_field_name.trim();
+                                if !name.is_empty() && !fields.iter().any(|s| s == name) {
+                                    fields.push(name.to_owned());
+                                }
                             }
-                        }
-                        (i.institution_code, fields)
-                    })
+                            (i.institution_code, fields)
+                        })
                 })
                 .collect::<HashMap<_, _>>()
         };
@@ -1717,18 +1807,7 @@ impl Backend {
                 let dist = haversine_m(origin.y, origin.x, pt.y, pt.x).round() as i64;
                 candidates.push((inst, quota_2027, slots_2027, pt, dist));
             } else {
-                unlocated_items.push(UnlocatedItem {
-                    restrictions: extract_restrictions(&inst),
-                    workplace_note: workplace_note(raw_addr).map(str::to_owned),
-                    institution_code: inst.institution_code,
-                    name: inst.name,
-                    r#type: inst.inst_type,
-                    address: inst.address.unwrap_or_default(),
-                    phone: inst.phone_number,
-                    quota_2027,
-                    slots_2027,
-                    service_fields: vec![],
-                });
+                unlocated_items.push(build_unlocated_item(inst, quota_2027, slots_2027));
             }
         }
 
@@ -1795,7 +1874,7 @@ impl Backend {
                     r#type: inst.inst_type,
                     workplace_note: workplace_note(&address).map(str::to_owned),
                     address,
-                    phone: inst.phone_number.filter(|p| !p.trim().is_empty()),
+                    phone: normalize_phone(inst.phone_number),
                     distance_m,
                     car,
                     car_reason,
@@ -1828,6 +1907,33 @@ pub(crate) fn all_fields(fields: &HashMap<u64, Vec<String>>) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+fn normalize_phone(phone: Option<String>) -> Option<String> {
+    phone.and_then(|p| {
+        let trimmed = p.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn build_unlocated_item(
+    inst: RawInstitution,
+    quota_2027: u32,
+    slots_2027: Vec<MobSlot2027>,
+) -> UnlocatedItem {
+    let raw_addr = inst.address.as_deref().unwrap_or("").trim();
+    UnlocatedItem {
+        restrictions: extract_restrictions(&inst),
+        workplace_note: workplace_note(raw_addr).map(str::to_owned),
+        institution_code: inst.institution_code,
+        name: inst.name,
+        r#type: inst.inst_type,
+        address: inst.address.unwrap_or_default(),
+        phone: normalize_phone(inst.phone_number),
+        quota_2027,
+        slots_2027,
+        service_fields: vec![],
+    }
 }
 
 pub fn workplace_note(raw: &str) -> Option<&str> {
@@ -2878,11 +2984,15 @@ mod tests {
         let encoded = percent_encode(query);
         let geocode_url = geocode_target(true, &encoded).unwrap();
         assert_eq!(geocode_url, format!("{KAKAO_ADDRESS_URL}?query={encoded}"));
+        assert!(is_allowed_kakao_auth_url(&geocode_url));
         assert!(!geocode_url.contains("k-skill-proxy"));
         assert!(!geocode_url.contains("nomadamas"));
 
         let car_endpoint = car_directions_target(true).unwrap();
         assert_eq!(car_endpoint, KAKAO_CAR_DIRECTIONS_URL);
+        assert!(is_allowed_kakao_auth_url(&format!(
+            "{car_endpoint}?origin=127.0365,37.5006&destination=127.0521,37.5159"
+        )));
         assert!(!car_endpoint.contains("k-skill-proxy"));
         assert!(!car_endpoint.contains("nomadamas"));
 
@@ -2916,7 +3026,7 @@ mod tests {
             .build()
             .into();
 
-        let geocode_body = get_text_with_retry_agent(
+        let geocode_body = get_text_with_retry_agent_raw(
             &test_agent,
             &format!("http://{addr}/v2/local/search/address.json?query={encoded}"),
             backend.kakao_key.as_str(),
@@ -2927,7 +3037,7 @@ mod tests {
             .unwrap();
         assert_eq!(point.address, "서울 강남구 역삼동 736");
 
-        let car_body = get_text_with_retry_agent(
+        let car_body = get_text_with_retry_agent_raw(
             &test_agent,
             &format!(
                 "http://{addr}/v1/directions?origin=127.0365,37.5006&destination=127.0521,37.5159"
@@ -3970,10 +4080,13 @@ mod tests {
             None,
             Some(""),
             Some("."),
+            Some("./home"),
             Some("relative/home"),
             Some("/tmp/../etc"),
+            Some("/tmp/test-home/.."),
             Some("/Users/example\n"),
             Some("/Users/example\0"),
+            Some("/Users/example\x7f"),
         ] {
             assert!(
                 default_secret_paths_from(bad_home).is_empty(),
@@ -3991,8 +4104,11 @@ mod tests {
     #[test]
     fn kakao_auth_is_restricted_to_official_https_hosts_and_fails_closed() {
         for allowed in [
+            "https://dapi.kakao.com/v2/local/search/address.json",
             "https://dapi.kakao.com/v2/local/search/address.json?query=test",
+            "https://dapi.kakao.com/v2/routing/publictraffic",
             "https://dapi.kakao.com/v2/routing/publictraffic?start_x=127&start_y=37",
+            "https://apis-navi.kakaomobility.com/v1/directions",
             "https://apis-navi.kakaomobility.com/v1/directions?origin=127,37&destination=127.1,37.1",
         ] {
             assert!(
@@ -4007,11 +4123,18 @@ mod tests {
             "https://dapi.kakao.com@evil.example/v2/local/search/address.json",
             "https://user:pass@dapi.kakao.com/v2/local/search/address.json",
             "https://dapi.kakao.com.evil.example/v2/local/search/address.json",
+            "https://k-skill-proxy.nomadamas.org/v1/kakao-local/geocode",
             "https://apiv2.gongikmoa.com/gov/offices",
             "https://127.0.0.1/v2/local/search/address.json",
             "https://dapi.kakao.com",
             "https://dapi.kakao.com/",
             "https://dapi.kakao.com/v1/user/me",
+            "https://dapi.kakao.com/v2/local/search/address.json/extra",
+            "https://dapi.kakao.com/v2/routing/publictraffic#frag",
+            "https://dapi.kakao.com/v2/routing/publictraffic?start_x=1#frag",
+            "https://apis-navi.kakaomobility.com/v1/directions?a=1\r\n",
+            "https://apis-navi.kakaomobility.com/v1/directions?a=1\n",
+            "https://apis-navi.kakaomobility.com/v1/directions/extra",
             "https://apis-navi.kakaomobility.com/v2/local/search/address.json",
             "not a url",
         ] {
@@ -4020,6 +4143,24 @@ mod tests {
                 "expected rejection for kakao auth url: {disallowed}"
             );
         }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let test_agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .proxy(None)
+            .max_redirects(0)
+            .build()
+            .into();
+        let err = get_text_with_retry_agent(
+            &test_agent,
+            &format!("http://{addr}/leak"),
+            Some("secret_key_must_not_be_sent"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ureq::Error::BadUri(_)));
+        assert!(listener.accept().is_err());
 
         let with_key = Backend::new(KakaoKey::from_option(Some("super_secret_kakao_key".into())));
         for bad_url in [
@@ -4048,5 +4189,107 @@ mod tests {
                 .unwrap_err(),
             "upstream request failed"
         );
+    }
+
+    #[test]
+    fn http_200_error_json_fails_parsing_and_cache_ttl_and_normalization() {
+        let err_payload = r#"{"code":-1,"msg":"bad key"}"#;
+        assert!(parse_kakao_address_response(err_payload, "서울특별시 강남구 역삼동 736").is_err());
+        assert!(parse_car_response(err_payload).is_err());
+
+        let backend = Backend::new(KakaoKey::from_option(None));
+        let t0 = Instant::now();
+        let after_plans_ttl = t0 + YEAR_PLANS_CACHE_TTL + Duration::from_secs(1);
+        let sample_plan = vec![YearPlanEntry {
+            year: 2026,
+            vacancy: 2,
+            service_field_name: "행정지원".into(),
+        }];
+        {
+            let mut memo = lock(&backend.year_plans_memo);
+            memo.insert(100, (t0, sample_plan.clone()));
+            memo.insert(200, (after_plans_ttl, sample_plan.clone()));
+        }
+        assert!(backend.cached_year_plans_at(100, after_plans_ttl).is_none());
+        assert_eq!(
+            backend
+                .cached_year_plans_at(200, after_plans_ttl)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let mut yp_memo = HashMap::from([
+            (1u64, (t0, sample_plan.clone())),
+            (2u64, (t0 + Duration::from_secs(110), sample_plan.clone())),
+        ]);
+        insert_timed(&mut yp_memo, 3u64, sample_plan, 2);
+        assert!(!yp_memo.contains_key(&1));
+        assert!(yp_memo.contains_key(&2));
+        assert!(yp_memo.contains_key(&3));
+
+        // Positive geocode cache entries expire after 24h and are pruned on eviction.
+        let after_hit_ttl = t0 + GEOCODE_HIT_TTL + Duration::from_secs(1);
+        let sample_pt = GeocodedPoint {
+            x: 127.03,
+            y: 37.5,
+            address: "서울 강남구".into(),
+        };
+        lock(&backend.geocode_memo).insert("expired-hit".into(), (t0, Some(sample_pt.clone())));
+        assert!(backend.cached_geocode_at("expired-hit", t0).is_some());
+        assert!(backend
+            .cached_geocode_at("expired-hit", after_hit_ttl)
+            .is_none());
+        let mut geo_memo = HashMap::new();
+        geo_memo.insert("expired-hit".into(), (t0, Some(sample_pt.clone())));
+        for i in 1..MAX_GEOCODE_CACHE_ENTRIES {
+            geo_memo.insert(
+                format!("fresh-hit-{i}"),
+                (after_hit_ttl, Some(sample_pt.clone())),
+            );
+        }
+        cache_geocode_at(
+            &mut geo_memo,
+            "new-hit".into(),
+            Some(sample_pt),
+            after_hit_ttl,
+        );
+        assert!(!geo_memo.contains_key("expired-hit"));
+        assert!(geo_memo.contains_key("new-hit"));
+
+        // UnlocatedItem.phone whitespace normalization
+        let ws_item = build_unlocated_item(
+            RawInstitution {
+                institution_code: 1,
+                name: "테스트기관".into(),
+                phone_number: Some("   \t\n ".into()),
+                ..Default::default()
+            },
+            1,
+            vec![],
+        );
+        assert_eq!(ws_item.phone, None);
+        let padded_item = build_unlocated_item(
+            RawInstitution {
+                institution_code: 2,
+                name: "테스트기관2".into(),
+                phone_number: Some(" 02-1234-5678 ".into()),
+                ..Default::default()
+            },
+            1,
+            vec![],
+        );
+        assert_eq!(padded_item.phone.as_deref(), Some("02-1234-5678"));
+
+        // PublicTrafficFare accepts float values
+        let float_fare = r#"{"status":"OK","routes":[{"properties":{"totalTime":600,"type":"SUBWAY","transfers":1,"fare":{"value":1500.0}}}]}"#;
+        let (route, reason) = parse_publictraffic_response(float_fare).unwrap();
+        assert_eq!(reason, None);
+        assert_eq!(route.unwrap().fare, 1500);
+
+        let float_min_fare = r#"{"status":"OK","routes":[{"properties":{"totalTime":600,"type":"BUS","transfers":0,"fare":{"min":1250.6}}}]}"#;
+        let (route2, reason2) = parse_publictraffic_response(float_min_fare).unwrap();
+        assert_eq!(reason2, None);
+        assert_eq!(route2.unwrap().fare, 1251);
     }
 }

@@ -7,7 +7,7 @@ use crate::service::{
     aggregate_2027_mob, clean_geocode_address, extract_restrictions, haversine_m, is_restricted_by,
     parallel_map, route_result, validate_short_text, workplace_note, Backend, BudaeFilter,
     CarRoute, GeocodedPoint, MobSlot2027, ProfileFilter, RawNextMobSlot, SearchError, TransitRoute,
-    MAX_SERVICE_FIELD_BYTES,
+    YearPlanEntry, MAX_SERVICE_FIELD_BYTES,
 };
 
 const ROUTE_BUDGET: usize = 36;
@@ -47,6 +47,14 @@ struct Query<'a> {
     service_field: &'a str,
 }
 
+fn parse_u32_digits(s: &str) -> Option<u32> {
+    if !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
 impl<'a> Query<'a> {
     fn parse(params: &'a Params) -> Result<Self, SearchError> {
         let get = |k: &str| params.get(k).map(|s| s.trim()).filter(|s| !s.is_empty());
@@ -59,13 +67,7 @@ impl<'a> Query<'a> {
             return Err(bad_districts());
         }
         for part in raw_sigungus.split(',') {
-            let token = part.trim();
-            if token.is_empty() || token.len() > 10 || !token.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(bad_districts());
-            }
-            let code = token
-                .parse::<u32>()
-                .ok()
+            let code = parse_u32_digits(part.trim())
                 .filter(|n| *n > 0)
                 .ok_or_else(bad_districts)?;
             if sigungus.len() == 6 || sigungus.contains(&code) {
@@ -76,13 +78,7 @@ impl<'a> Query<'a> {
         let int = |k: &str, lo, hi| {
             get(k)
                 .map(|s| {
-                    if s.len() > 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
-                        return Err(SearchError::BadRequest(format!(
-                            "{k} 값은 {lo}~{hi} 사이의 정수여야 합니다."
-                        )));
-                    }
-                    s.parse::<u32>()
-                        .ok()
+                    parse_u32_digits(s)
                         .filter(|n| (lo..=hi).contains(n))
                         .ok_or_else(|| {
                             SearchError::BadRequest(format!(
@@ -311,20 +307,28 @@ fn summarize_months(items: &[ZoneItem]) -> [u32; 12] {
     months
 }
 
+fn apply_year_plans(item: &mut ZoneItem, plans: &[YearPlanEntry]) {
+    item.service_field_year = plans
+        .iter()
+        .filter(|p| p.year <= 2027 && !p.service_field_name.trim().is_empty())
+        .map(|p| p.year)
+        .max();
+    item.service_fields = plans
+        .iter()
+        .filter(|p| Some(p.year) == item.service_field_year)
+        .map(|p| p.service_field_name.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    item.service_fields.sort();
+    item.service_fields.dedup();
+}
+
 fn attach_fields(backend: &Backend, mut item: ZoneItem) -> ZoneItem {
     if item.institution_code == 0 {
         return item;
     }
     if let Ok(plans) = backend.fetch_year_plans_cached(item.institution_code) {
-        item.service_field_year = plans.iter().map(|p| p.year).filter(|y| *y <= 2027).max();
-        item.service_fields = plans
-            .into_iter()
-            .filter(|p| Some(p.year) == item.service_field_year)
-            .map(|p| p.service_field_name.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
-        item.service_fields.sort();
-        item.service_fields.dedup();
+        apply_year_plans(&mut item, &plans);
     }
     item
 }
@@ -463,6 +467,16 @@ fn rank(
     (within, over)
 }
 
+fn sort_unavailable(unavailable: &mut [ZoneItem]) {
+    unavailable.sort_by_key(|i| {
+        (
+            i.reason == Some("beyond_reach"),
+            i.budget_skipped,
+            i.distance_key(),
+        )
+    });
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CommuteZoneResponse {
@@ -489,31 +503,36 @@ pub(crate) fn search(
 ) -> Result<CommuteZoneResponse, SearchError> {
     let q = Query::parse(params)?;
     let origin = geocode_origin(backend, q.address)?;
-    let labels = backend
+    let labels: HashMap<u32, String> = backend
         .fetch_sigungus()
         .map(|s| {
             s.items
                 .into_iter()
+                .filter(|i| !i.name.trim().is_empty())
                 .map(|i| (i.code, i.name))
-                .collect::<HashMap<_, _>>()
+                .collect()
         })
         .unwrap_or_default();
-    let districts: Vec<_> = q
-        .sigungus
-        .iter()
-        .map(|&code| District {
-            code,
-            name: labels
-                .get(&code)
-                .cloned()
-                .unwrap_or_else(|| code.to_string()),
-        })
-        .collect();
-    let rows = parallel_map(districts.clone(), |d| {
-        fetch_slots(backend, d.code).map(|rows| (d, rows))
+    let rows = parallel_map(q.sigungus.clone(), |code| {
+        let slots = fetch_slots(backend, code)?;
+        let name = labels
+            .get(&code)
+            .cloned()
+            .or_else(|| {
+                slots.iter().find_map(|r| {
+                    r.sigungu
+                        .as_ref()
+                        .map(|s| s.name.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+            })
+            .unwrap_or_else(|| code.to_string());
+        Ok((District { code, name }, slots))
     })
     .into_iter()
     .collect::<Result<Vec<_>, _>>()?;
+    let districts: Vec<_> = rows.iter().map(|(d, _)| d.clone()).collect();
     let (mut items, mut months) = eligible(rows, &q);
     let mut prefilter_fields = Vec::new();
     if !q.service_field.is_empty() {
@@ -530,14 +549,27 @@ pub(crate) fn search(
         .iter()
         .map(|i| clean_geocode_address(&i.address))
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
         .collect();
-    let coords = parallel_map(addresses.into_iter().collect(), |s| {
-        backend.geocode(&s).ok().flatten().map(|p| (s, p))
-    })
-    .into_iter()
-    .flatten()
-    .collect();
+    let mut coords = HashMap::new();
+    let mut missing = Vec::new();
+    for addr in addresses {
+        if let Some(cached) = backend.cached_geocode(addr) {
+            if let Some(p) = cached {
+                coords.insert(addr.to_owned(), p);
+            }
+        } else {
+            missing.push(addr.to_owned());
+        }
+    }
+    if !missing.is_empty() {
+        coords.extend(
+            parallel_map(missing, |s| {
+                backend.geocode(&s).ok().flatten().map(|p| (s, p))
+            })
+            .into_iter()
+            .flatten(),
+        );
+    }
     let buckets = locate(items, &origin, &coords);
     let candidate_count = buckets.confirmed.len();
     let (mut checked, mut unavailable) = select_routes(
@@ -549,12 +581,10 @@ pub(crate) fn search(
     let o = [origin.x, origin.y];
     apply_warmed_routes(backend, o, q.mode, &mut checked);
     let (mut within, over_cutoff_count) = rank(checked, q.mode, q.max_minutes, &mut unavailable);
+    sort_unavailable(&mut unavailable);
     let rest = within.split_off(SECONDARY_BUDGET.min(within.len()));
     apply_warmed_routes(backend, o, q.mode.secondary(), &mut within);
     within.extend(rest);
-    if q.service_field.is_empty() {
-        within = parallel_map(within, |i| attach_fields(backend, i));
-    }
     let mut hq = buckets.hq;
     hq.sort_by_key(ZoneItem::distance_key);
     let mut extra_hq = hq.split_off(HQ_ROUTE_BUDGET.min(hq.len()));
@@ -563,8 +593,45 @@ pub(crate) fn search(
         i.reason = Some("budget_skipped");
     }
     apply_warmed_routes(backend, o, q.mode, &mut hq);
+    let mut unlocated = buckets.unlocated;
+    let checked_unavailable_len = unavailable
+        .iter()
+        .take_while(|i| !i.budget_skipped && i.reason != Some("beyond_reach"))
+        .count();
     if q.service_field.is_empty() {
-        hq = parallel_map(hq, |i| attach_fields(backend, i));
+        let mut codes_to_warm: Vec<u64> = within
+            .iter()
+            .chain(hq.iter())
+            .chain(unlocated.iter())
+            .chain(unavailable[..checked_unavailable_len].iter())
+            .map(|i| i.institution_code)
+            .filter(|&c| c > 0)
+            .collect();
+        codes_to_warm.sort_unstable();
+        codes_to_warm.dedup();
+        let plans_by_code: HashMap<u64, Vec<YearPlanEntry>> = if codes_to_warm.is_empty() {
+            HashMap::new()
+        } else {
+            parallel_map(codes_to_warm, |code| {
+                backend
+                    .fetch_year_plans_cached(code)
+                    .ok()
+                    .map(|p| (code, p))
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+        };
+        for item in within
+            .iter_mut()
+            .chain(hq.iter_mut())
+            .chain(unlocated.iter_mut())
+            .chain(unavailable[..checked_unavailable_len].iter_mut())
+        {
+            if let Some(plans) = plans_by_code.get(&item.institution_code) {
+                apply_year_plans(item, plans);
+            }
+        }
     }
     let mut available_service_fields: Vec<String> = prefilter_fields
         .into_iter()
@@ -572,6 +639,8 @@ pub(crate) fn search(
             within
                 .iter()
                 .chain(hq.iter())
+                .chain(unlocated.iter())
+                .chain(unavailable[..checked_unavailable_len].iter())
                 .flat_map(|i| i.service_fields.iter().cloned()),
         )
         .collect();
@@ -593,7 +662,7 @@ pub(crate) fn search(
         within_cutoff_items: within,
         hq_items: hq,
         route_unavailable_items: unavailable,
-        unlocated_items: buckets.unlocated,
+        unlocated_items: unlocated,
     })
 }
 
@@ -903,5 +972,84 @@ mod tests {
             .unwrap(),
         );
         assert_eq!((deduped[0].quota_2027, deduped_months[4]), (3, 3));
+    }
+
+    #[test]
+    fn sort_unavailable_orders_route_failed_before_budget_skipped_and_beyond_reach() {
+        let mut beyond = candidate(1, 1, 50_000);
+        beyond.reason = Some("beyond_reach");
+
+        let mut skipped_far = candidate(2, 1, 2_000);
+        skipped_far.budget_skipped = true;
+        skipped_far.reason = Some("budget_skipped");
+
+        let mut skipped_near = candidate(3, 1, 1_000);
+        skipped_near.budget_skipped = true;
+        skipped_near.reason = Some("budget_skipped");
+
+        let failed_far = candidate(4, 1, 4_000);
+        let failed_near = candidate(5, 1, 3_000);
+
+        let mut list = vec![beyond, skipped_far, failed_far, skipped_near, failed_near];
+        sort_unavailable(&mut list);
+        assert_eq!(
+            list.iter().map(|i| i.institution_code).collect::<Vec<_>>(),
+            [5, 4, 3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn apply_year_plans_skips_blank_latest_year_and_future_years() {
+        let mut item = candidate(10, 1, 500);
+        let plans = vec![
+            YearPlanEntry {
+                year: 2028,
+                vacancy: 2,
+                service_field_name: "미래 분야".into(),
+            },
+            YearPlanEntry {
+                year: 2027,
+                vacancy: 3,
+                service_field_name: "   ".into(),
+            },
+            YearPlanEntry {
+                year: 2026,
+                vacancy: 2,
+                service_field_name: " 일반행정 지원 ".into(),
+            },
+            YearPlanEntry {
+                year: 2026,
+                vacancy: 1,
+                service_field_name: "복지 지원".into(),
+            },
+            YearPlanEntry {
+                year: 2026,
+                vacancy: 1,
+                service_field_name: "일반행정 지원".into(),
+            },
+            YearPlanEntry {
+                year: 2025,
+                vacancy: 1,
+                service_field_name: "구년도 분야".into(),
+            },
+        ];
+        apply_year_plans(&mut item, &plans);
+        assert_eq!(item.service_field_year, Some(2026));
+        assert_eq!(item.service_fields, vec!["복지 지원", "일반행정 지원"]);
+    }
+
+    #[test]
+    fn query_rejects_plus_prefixed_integers() {
+        for raw in [
+            "address=Seoul&sigungus=11680&maxMinutes=%2B45",
+            "address=Seoul&sigungus=11680&month=%2B3",
+            "address=Seoul&sigungus=%2B11680",
+        ] {
+            let p = crate::parse_query(raw);
+            assert!(
+                matches!(Query::parse(&p), Err(SearchError::BadRequest(_))),
+                "{raw}"
+            );
+        }
     }
 }

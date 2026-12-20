@@ -121,7 +121,14 @@
 
   const dialog = id("route-detail-dialog");
   let detailRequest;
-  dialog.addEventListener("close", () => detailRequest?.abort());
+  let lastRouteTrigger = null;
+  dialog.addEventListener("close", () => {
+    detailRequest?.abort();
+    detailRequest = null;
+    dialog.setAttribute("aria-busy", "false");
+    if (lastRouteTrigger && document.contains(lastRouteTrigger)) lastRouteTrigger.focus();
+    lastRouteTrigger = null;
+  });
   dialog.addEventListener("click", (event) => {
     if (event.target !== dialog || (event.clientX === 0 && event.clientY === 0)) return;
     const box = dialog.getBoundingClientRect();
@@ -216,10 +223,18 @@
     detailRequest?.abort();
     const req = new AbortController();
     detailRequest = req;
+    const status = id("route-detail-status");
     const host = id("route-detail-content");
-    host.textContent = "상세 경로를 조회하고 있습니다…";
+    host.replaceChildren();
+    status.setAttribute("role", "status");
+    status.className = "";
+    status.textContent = "상세 경로를 조회하고 있습니다…";
     id("route-detail-title").textContent = (params.name || "기관") + " · 경로·지도 상세";
-    if (!dialog.open) dialog.showModal();
+    dialog.setAttribute("aria-busy", "true");
+    if (!dialog.open) {
+      lastRouteTrigger = document.activeElement && typeof document.activeElement.focus === "function" ? document.activeElement : null;
+      dialog.showModal();
+    }
     try {
       const fields = Object.fromEntries(Object.entries(params).filter(([, v]) => v != null && v !== ""));
       // Published addresses can include lengthy assignment notes. Look these up by institution code.
@@ -227,9 +242,24 @@
         delete fields.instAddress;
       }
       const data = await requestJson("/api/route-detail", {signal: req.signal, body: fields});
-      if (!req.signal.aborted) detailView(data, host);
+      if (!req.signal.aborted) {
+        status.setAttribute("role", "status");
+        status.className = "";
+        status.textContent = "";
+        detailView(data, host);
+      }
     } catch (err) {
-      if (!req.signal.aborted) host.replaceChildren(el("p", err.message, "banner banner-error"), button("다시 시도", () => openRouteDetail(params)));
+      if (!req.signal.aborted) {
+        status.setAttribute("role", "alert");
+        status.className = "banner banner-error";
+        status.textContent = err.message;
+        host.replaceChildren(button("다시 시도", () => openRouteDetail(params)));
+      }
+    } finally {
+      if (detailRequest === req) {
+        detailRequest = null;
+        dialog.setAttribute("aria-busy", "false");
+      }
     }
   }
 
@@ -268,6 +298,9 @@
     28245: [28237,28260,11500,"경기도 부천시","경기도 김포시"],
     30200: [30170,30230,30140], 29170: [29200,29155,29110], 31140: [31110,31200,31710],
   });
+  function resetZoneMap() {
+    id("zone-map").replaceChildren(el("p", "조회할 지역과 출발지를 입력하고 통근권 조회를 누르면 지도가 표시됩니다.", "empty-state zone-map-empty"));
+  }
   function resetZoneMeta() {
     const monthSel = id("zone-month");
     if (monthSel) {
@@ -279,16 +312,27 @@
     const fieldList = id("zone-field-list");
     if (fieldList) fieldList.replaceChildren();
   }
-  function updateChips() {
+  function updateChips(focusIndex = null) {
     const root = id("zone-chips");
     root.replaceChildren();
-    for (const [code, name] of districts) {
-      const b = button(name + " ×", () => { districts.delete(code); resetZoneMeta(); updateChips(); });
+    const entries = [...districts];
+    entries.forEach(([code, name], idx) => {
+      const b = button(name + " ×", () => { districts.delete(code); resetZoneMeta(); updateChips(idx); });
       b.setAttribute("aria-label", name + " 삭제");
       root.append(b);
-    }
+    });
     id("zone-add").disabled = !district.value || districts.has(district.value) || districts.size >= 6;
     id("zone-neighbors").disabled = !district.value || districts.size >= 6;
+    if (typeof focusIndex === "number") {
+      const buttons = root.querySelectorAll("button");
+      if (buttons.length) {
+        buttons[Math.min(focusIndex, buttons.length - 1)].focus();
+      } else {
+        const addBtn = id("zone-add");
+        if (!addBtn.disabled) addBtn.focus();
+        else district.focus();
+      }
+    }
   }
   function resolveDistrict(target) {
     const directory = window.gongikCommute?.getDirectory?.() || [];
@@ -338,7 +382,8 @@
       const buttons = Array.from(tabs.querySelectorAll('[role="tab"]'));
       const i = buttons.indexOf(e.target);
       if (i < 0) return;
-      const next = { Home: 0, End: buttons.length - 1, ArrowLeft: (i + buttons.length - 1) % buttons.length, ArrowRight: (i + 1) % buttons.length }[e.key];
+      const keyMap = Object.assign(Object.create(null), { Home: 0, End: buttons.length - 1, ArrowLeft: (i + buttons.length - 1) % buttons.length, ArrowRight: (i + 1) % buttons.length });
+      const next = keyMap[e.key];
       if (next == null) return;
       e.preventDefault();
       e.stopPropagation();
@@ -356,7 +401,11 @@
   }
   function itemActions(i, address) {
     const actions = el("div", null, "zone-actions");
-    if (i.point) actions.append(button("경로·지도 상세", () => openRouteDetail({ address, sigungu: i.sigunguCode, code: i.institutionCode || undefined, name: i.name, instAddress: i.address, workplaceNote: i.workplaceNote })));
+    if (i.point) {
+      const routeBtn = button("경로·지도 상세", () => openRouteDetail({ address, sigungu: i.sigunguCode, code: i.institutionCode || undefined, name: i.name, instAddress: i.address, workplaceNote: i.workplaceNote }));
+      routeBtn.setAttribute("aria-haspopup", "dialog");
+      actions.append(routeBtn);
+    }
     if (!i.institutionCode) return actions;
     actions.append(window.gongikPortfolio.bookmarkButton(i), window.competition.institutionButton(i.institutionCode, i.name));
     return actions;
@@ -431,24 +480,31 @@
     makeMap(id("zone-map"), pins);
   }
   async function searchZone() {
-    const input = id("address-input"), status = id("zone-status");
+    const input = id("address-input"), status = id("zone-status"), zonePanel = id("zone-panel");
     zoneRequest?.abort();
+    zoneRequest = null;
+    zonePanel.setAttribute("aria-busy", "false");
+    status.setAttribute("role", "status");
     status.className = "status";
     if (!input.value.trim()) {
       lastZone = null;
       resetZoneMeta();
-      id("zone-map").replaceChildren();
+      resetZoneMap();
       id("zone-results").replaceChildren();
+      input.setAttribute("aria-invalid", "true");
       input.focus();
+      status.setAttribute("role", "alert");
       status.textContent = "출발지 주소를 입력하세요.";
       return;
     }
+    input.removeAttribute("aria-invalid");
     if (!districts.size) {
       lastZone = null;
       resetZoneMeta();
-      id("zone-map").replaceChildren();
+      resetZoneMap();
       id("zone-results").replaceChildren();
       id("zone-add").focus();
+      status.setAttribute("role", "alert");
       status.textContent = "시·군·구를 한 곳 이상 추가하세요.";
       return;
     }
@@ -458,19 +514,27 @@
     zoneRequest = req;
     lastZone = null;
     resetZoneMeta();
-    id("zone-map").replaceChildren();
+    resetZoneMap();
     id("zone-results").replaceChildren();
+    zonePanel.setAttribute("aria-busy", "true");
     status.textContent = "선택한 지역의 2027년 소집 계획과 경로를 확인하고 있습니다…";
     try {
       const data = await requestJson("/api/commute-zone", {signal: req.signal, body: params});
       if (!req.signal.aborted) {
+        status.setAttribute("role", "status");
         status.className = "status";
         renderZone(data, params.address);
       }
     } catch (err) {
       if (!req.signal.aborted) {
+        status.setAttribute("role", "alert");
         status.className = "status banner banner-error";
         status.replaceChildren(el("span", err.message), button("다시 시도", () => searchZone()));
+      }
+    } finally {
+      if (zoneRequest === req) {
+        zoneRequest = null;
+        zonePanel.setAttribute("aria-busy", "false");
       }
     }
   }
@@ -488,9 +552,10 @@
   }
   function applyPublicState(state, directory = []) {
     const dir = directory.length ? directory : (window.gongikCommute?.getDirectory?.() || []);
-    const codes = (state.sigungus || "").split(",").filter(Boolean);
+    const rawCodes = (state.sigungus || "").split(",").filter(Boolean);
     let zoneCapNotice = "";
-    if (codes.length && codes.every(v => /^\d+$/.test(v) && Number(v) > 0 && Number(v) <= 4294967295)) {
+    if (rawCodes.length && rawCodes.every(v => /^\d+$/.test(v) && Number(v) > 0 && Number(v) <= 4294967295)) {
+      const codes = [...new Set(rawCodes)];
       seeded = true;
       districts.clear();
       for (const code of codes.slice(0, 6)) districts.set(code, dir.find(d => String(d.code) === code)?.name || [...district.options].find(o => o.value === code)?.textContent || code);
@@ -506,6 +571,7 @@
     resetZoneMeta();
     updateChips();
     const status = id("zone-status");
+    status.setAttribute("role", "status");
     status.className = "status";
     if (zoneCapNotice) status.textContent = zoneCapNotice;
   }

@@ -2,6 +2,12 @@
 name = "gongikmap"
 version = "0.2.0"
 edition = "2021"
+description = "사회복무요원 복무기관 2027 공석·실측 통근·경쟁률·포트폴리오 비교 로컬 웹 앱"
+repository = "https://github.com/vaporlocomotive-dev/gongikmap"
+license = "MIT"
+readme = "README.md"
+keywords = ["korea", "commute", "local-server", "cli", "web"]
+categories = ["command-line-utilities", "web-programming::http-server"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

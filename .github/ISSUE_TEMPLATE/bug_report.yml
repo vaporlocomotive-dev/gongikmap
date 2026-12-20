@@ -1,0 +1,84 @@
+name: 버그 제보
+description: 공익맵 v2 사용 중 발생한 오류나 비정상 동작을 제보합니다.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **개인정보·보안 주의**
+        > - 실제 거주지 주소, Kakao API 키(`KAKAO_REST_KEY`, `~/.config/gongikmap/secrets.env` 내용), 병무민원포털 본인인증 세션·원본 덤프는 **절대 붙여넣지 마세요**.
+        > - 보안 취약점은 공개 이슈가 아닌 [비공개 보안 제보](https://github.com/vaporlocomotive-dev/gongikmap/security/advisories/new)로 전달해 주세요.
+
+  - type: input
+    id: os
+    attributes:
+      label: 운영체제 (OS)
+      description: 실행 중인 운영체제와 아키텍처를 적어주세요.
+      placeholder: "예: macOS 15 (arm64), Ubuntu 24.04 (x86_64), Windows 11"
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Rust / Node.js / 브라우저 버전
+      description: "`rustc --version`, `node --version`, 사용 중인 브라우저를 적어주세요."
+      placeholder: "예: rustc 1.85.0, Node v22.14.0, Chrome 134"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 발생 탭 또는 API 엔드포인트
+      description: 문제가 발생한 화면 탭이나 API 경로를 선택해 주세요.
+      options:
+        - "Tab 1: 2027 티오 · 통근 조회 (/api/search)"
+        - "Tab 2: 복무지 경쟁률 · 스택 분석 (/api/competition, /api/institution-history)"
+        - "Tab 2: 붙여넣기 모드 (/api/institution-catalog)"
+        - "Tab 3: 통합 통근권 N분 · 지도 · 경로 상세 (/api/commute-zone, /api/route-detail)"
+        - "Tab 4: 1·2지망 포트폴리오 (/api/portfolio)"
+        - "비교함 · 찜 · 공유 링크 · CSV 내보내기 (/api/compare)"
+        - "지역 목록 · 복무분야 (/api/sigungus, /api/service-fields)"
+        - "서버 기동 · 환경변수 · 보안 헤더"
+        - "기타"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 재현 절차
+      description: 문제를 재현하는 단계를 순서대로 적어주세요. 주소는 역 이름이나 가상 예시 주소를 사용해 주세요.
+      placeholder: |
+        1. 서버 실행 조건 (예: 기본값 / NO_FALLBACK_PROXY=1 / REQUIRE_SAME_ORIGIN=1)
+        2. 선택한 지역 및 필터
+        3. 클릭하거나 호출한 동작
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 기대 동작
+      description: 정상적으로 동작했을 때 예상한 결과를 적어주세요.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 실제 동작
+      description: 실제로 발생한 현상이나 오류 메시지를 적어주세요.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 민감정보를 제거한 로그 또는 추가 정보 (선택)
+      description: API 키, 실제 주소, 개인 인증 정보가 포함되지 않았는지 다시 확인한 뒤 붙여넣어 주세요.
+      render: text
+    validations:
+      required: false

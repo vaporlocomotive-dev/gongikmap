@@ -211,6 +211,22 @@ fn fetch_rows<T: DeserializeOwned>(backend: &Backend, path: &str) -> Result<Vec<
         .map_err(|e| SearchError::Upstream(format!("모집 자료 형식 오류: {e}")))
 }
 
+fn parse_u32_digits(s: &str) -> Option<u32> {
+    if !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_u64_digits(s: &str) -> Option<u64> {
+    if !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
 fn number(
     params: &Params,
     key: &str,
@@ -219,20 +235,7 @@ fn number(
     params
         .get(key)
         .map(|s| {
-            let trimmed = s.trim();
-            if trimmed.is_empty()
-                || trimmed.len() > 10
-                || !trimmed.bytes().all(|b| b.is_ascii_digit())
-            {
-                return Err(SearchError::BadRequest(format!(
-                    "{key} 값의 범위는 {}~{}입니다.",
-                    range.start(),
-                    range.end()
-                )));
-            }
-            trimmed
-                .parse()
-                .ok()
+            parse_u32_digits(s.trim())
                 .filter(|v| range.contains(v))
                 .ok_or_else(|| {
                     SearchError::BadRequest(format!(
@@ -258,6 +261,18 @@ struct Query<'a> {
 
 impl<'a> Query<'a> {
     fn parse(params: &'a Params) -> Result<Self, SearchError> {
+        if let Some(raw_month) = params
+            .get("month")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if parse_u32_digits(raw_month)
+                .filter(|v| (1..=12).contains(v))
+                .is_none()
+            {
+                return Err(SearchError::BadRequest("month는 1~12여야 합니다.".into()));
+            }
+        }
         Ok(Self {
             opts: SearchOpts::parse(params)?,
             seon_bok_mu: match params
@@ -281,7 +296,19 @@ impl<'a> Query<'a> {
                 params.get("filters").map(String::as_str).unwrap_or(""),
             )
             .map_err(SearchError::BadRequest)?,
-            my_stack: number(params, "myStack", 0..=3)?.map(|v| v as usize),
+            my_stack: params
+                .get("myStack")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    parse_u32_digits(s)
+                        .filter(|v| (0..=3).contains(v))
+                        .map(|v| v as usize)
+                        .ok_or_else(|| {
+                            SearchError::BadRequest("myStack 값의 범위는 0~3입니다.".into())
+                        })
+                })
+                .transpose()?,
             address: crate::service::optional_address(params, "address")?,
         })
     }
@@ -295,7 +322,8 @@ fn filter_calendar(
     report.items.retain(|s| {
         let budae = s.plan.budae.trim();
         q.opts.budae.matches((!budae.is_empty()).then_some(budae))
-            && q.seon_bok_mu.is_none_or(|v| v == s.plan.seon_bok_mu_yn)
+            && q.seon_bok_mu
+                .is_none_or(|v| s.plan.seon_bok_mu_yn.trim().eq_ignore_ascii_case(v))
     });
     let fields = fetch_fields(
         &report
@@ -353,17 +381,27 @@ pub(crate) fn competition(backend: &Backend, params: &Params) -> Result<Competit
         let institutions = backend
             .fetch_institutions(q.sigungu)
             .map_err(|e| SearchError::Upstream(format!("기관 목록 조회 실패: {e}")))?;
-        attach_distances(&mut result.items, &institutions, |address| {
-            let p = backend.geocode(address).ok().flatten()?;
-            Some(haversine_m(origin.y, origin.x, p.y, p.x).round() as i64)
-        });
+        attach_distances_with_cache(
+            &mut result.items,
+            &institutions,
+            |address| {
+                backend.cached_geocode(address).map(|opt| {
+                    opt.map(|p| haversine_m(origin.y, origin.x, p.y, p.x).round() as i64)
+                })
+            },
+            |address| {
+                let p = backend.geocode(address).ok().flatten()?;
+                Some(haversine_m(origin.y, origin.x, p.y, p.x).round() as i64)
+            },
+        );
     }
     Ok(result)
 }
 
-fn attach_distances(
+fn attach_distances_with_cache(
     items: &mut [Slot],
     institutions: &[RawInstitution],
+    cached_distance: impl Fn(&str) -> Option<Option<i64>>,
     distance: impl Fn(&str) -> Option<i64> + Sync,
 ) {
     let inst_addrs: HashMap<u64, &str> = institutions
@@ -412,13 +450,21 @@ fn attach_distances(
             (!clean.is_empty()).then(|| clean.to_owned())
         })
         .collect();
-    let distances: HashMap<String, Option<i64>> =
-        parallel_map(needed.into_iter().collect(), |addr| {
+    let mut distances: HashMap<String, Option<i64>> = HashMap::new();
+    let mut missing = Vec::new();
+    for addr in needed {
+        if let Some(hit) = cached_distance(&addr) {
+            distances.insert(addr, hit);
+        } else {
+            missing.push(addr);
+        }
+    }
+    if !missing.is_empty() {
+        distances.extend(parallel_map(missing, |addr| {
             let dist = distance(&addr);
             (addr, dist)
-        })
-        .into_iter()
-        .collect();
+        }));
+    }
     for item in items {
         item.distance_m = item
             .address
@@ -427,6 +473,15 @@ fn attach_distances(
             .filter(|clean| !clean.is_empty())
             .and_then(|clean| distances.get(clean).copied().flatten());
     }
+}
+
+#[cfg(test)]
+fn attach_distances(
+    items: &mut [Slot],
+    institutions: &[RawInstitution],
+    distance: impl Fn(&str) -> Option<i64> + Sync,
+) {
+    attach_distances_with_cache(items, institutions, |_| None, distance);
 }
 
 #[derive(Serialize)]
@@ -472,12 +527,12 @@ fn history_report(raw: Vec<RawSlot>, mut year_plans: Vec<YearPlan>) -> History {
 pub(crate) fn history(backend: &Backend, params: &Params) -> Result<History, SearchError> {
     let code = params
         .get("code")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(|s| parse_u64_digits(s.trim()))
         .filter(|&c| c > 0)
         .ok_or_else(|| SearchError::BadRequest("유효한 기관 코드가 필요합니다.".into()))?;
-    let records = fetch_rows(backend, &format!("plans/{code}"))?;
+    let mut records: Vec<RawSlot> = fetch_rows(backend, &format!("plans/{code}"))?;
+    records
+        .retain(|r| r.institution.institution_code == 0 || r.institution.institution_code == code);
     let year_plans = backend.fetch_year_plans_cached(code).unwrap_or_default();
     Ok(history_report(records, year_plans))
 }
@@ -851,5 +906,60 @@ mod tests {
             ),
             (Some("정본 일반 주소"), Some(222), false)
         );
+    }
+
+    #[test]
+    fn seon_bok_mu_comparison_trims_and_folds_ascii_case() {
+        let mut lower_n = raw();
+        lower_n.plan.seon_bok_mu_yn = " n ".into();
+        let mut lower_y = raw();
+        lower_y.plan.seon_bok_mu_yn = " y ".into();
+
+        let params_n = parse_query("sigungu=11680&seonBokMu=N");
+        let q_n = Query::parse(&params_n).unwrap();
+        let mut report_n = analyze(vec![lower_n, lower_y], &[], None);
+        filter_calendar(&mut report_n, &q_n, |_| HashMap::new());
+        assert_eq!(report_n.items.len(), 1);
+        assert_eq!(report_n.items[0].plan.seon_bok_mu_yn, " n ");
+
+        let mut upper_n = raw();
+        upper_n.plan.seon_bok_mu_yn = "N".into();
+        let mut mixed_y = raw();
+        mixed_y.plan.seon_bok_mu_yn = "\ty ".into();
+        let params_y = parse_query("sigungu=11680&seonBokMu=Y");
+        let q_y = Query::parse(&params_y).unwrap();
+        let mut report_y = analyze(vec![upper_n, mixed_y], &[], None);
+        filter_calendar(&mut report_y, &q_y, |_| HashMap::new());
+        assert_eq!(report_y.items.len(), 1);
+        assert_eq!(report_y.items[0].plan.seon_bok_mu_yn, "\ty ");
+    }
+
+    #[test]
+    fn blank_my_stack_is_none_and_plus_prefixed_numbers_are_rejected() {
+        for raw_query in ["sigungu=11680&myStack=", "sigungu=11680&myStack=%20%20"] {
+            let params = parse_query(raw_query);
+            let q = Query::parse(&params).expect("blank myStack should be None");
+            assert_eq!(q.my_stack, None);
+        }
+        for raw_query in [
+            "sigungu=%2B11680",
+            "sigungu=11680&year=%2B2026",
+            "sigungu=11680&round=%2B1",
+            "sigungu=11680&month=%2B3",
+            "sigungu=11680&myStack=%2B1",
+        ] {
+            assert!(
+                matches!(
+                    Query::parse(&parse_query(raw_query)),
+                    Err(SearchError::BadRequest(_))
+                ),
+                "{raw_query}"
+            );
+        }
+        let backend = Backend::new(crate::service::KakaoKey::from_option(None));
+        assert!(matches!(
+            history(&backend, &parse_query("code=%2B12345")),
+            Err(SearchError::BadRequest(_))
+        ));
     }
 }
