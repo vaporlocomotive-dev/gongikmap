@@ -175,9 +175,15 @@ pub(crate) fn parse_publictraffic_detail(
     Ok(Some(TransitDetail { summary, steps }))
 }
 
-pub(crate) fn parse_car_detail(body: &str) -> Result<Option<CarDetail>, serde_json::Error> {
-    let data: Value = serde_json::from_str(body)?;
-    let route = &data["routes"][0];
+pub(crate) fn parse_car_detail(body: &str) -> Result<Option<CarDetail>, &'static str> {
+    let data: Value = serde_json::from_str(body).map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)?;
+    let routes = data
+        .get("routes")
+        .and_then(Value::as_array)
+        .ok_or(TRANSIT_REASON_UPSTREAM_ERROR)?;
+    let Some(route) = routes.first() else {
+        return Ok(None);
+    };
     if route
         .get("result_code")
         .is_some_and(crate::service::car_result_failed)
@@ -237,24 +243,35 @@ fn parse_request(p: &HashMap<String, String>) -> Result<Request<'_>, SearchError
     let address = required_address(p)?;
     let code = p
         .get("code")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
         .map(|v| {
-            v.trim()
-                .parse::<u64>()
+            if !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(SearchError::BadRequest(
+                    "유효한 기관 코드가 필요합니다.".into(),
+                ));
+            }
+            v.parse::<u64>()
                 .ok()
                 .filter(|v| *v > 0)
                 .ok_or_else(|| SearchError::BadRequest("유효한 기관 코드가 필요합니다.".into()))
         })
         .transpose()?;
-    let sigungu = p
-        .get("sigungu")
-        .map(|v| {
-            v.trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|v| *v > 0)
-                .ok_or_else(|| SearchError::BadRequest("유효한 시·군·구 코드가 필요합니다.".into()))
-        })
-        .transpose()?;
+    let sigungu =
+        p.get("sigungu")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                if !v.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(SearchError::BadRequest(
+                        "유효한 시·군·구 코드가 필요합니다.".into(),
+                    ));
+                }
+                v.parse::<u32>().ok().filter(|v| *v > 0).ok_or_else(|| {
+                    SearchError::BadRequest("유효한 시·군·구 코드가 필요합니다.".into())
+                })
+            })
+            .transpose()?;
     let inst_address = crate::service::optional_address(p, "instAddress")?.unwrap_or_default();
     if inst_address.is_empty() && (code.is_none() || sigungu.is_none()) {
         return Err(SearchError::BadRequest(
@@ -369,6 +386,7 @@ pub(crate) fn detail(
     dest.workplace_note = workplace_note(&dest.address)
         .map(str::to_owned)
         .or(dest.workplace_note);
+    dest.is_hq_address = dest.workplace_note.is_some();
     let pt = geocode_origin(backend, address)?;
     let origin = Origin {
         label: pt.address,
@@ -406,25 +424,45 @@ pub(crate) fn detail(
         }
     };
     let (dx, dy) = (dest_point.x, dest_point.y);
-    response.destination.is_hq_address = response.destination.workplace_note.is_some();
     response.destination.x = Some(dx);
     response.destination.y = Some(dy);
     response.unlocated = false;
     response.straight_distance_m = Some(haversine_m(pt.y, pt.x, dy, dx).round() as i64);
+    let (ox, oy) = (pt.x, pt.y);
     if backend.has_kakao_key() {
-        let url = format!("https://dapi.kakao.com/v2/routing/publictraffic?start_x={}&start_y={}&end_x={dx}&end_y={dy}", pt.x, pt.y);
-        (response.transit, response.transit_reason) = route_result(
-            backend
-                .get_route_text(&url, true)
-                .and_then(|s| parse_publictraffic_detail(&s)),
-        );
+        let ((transit, transit_reason), (car, car_reason)) = std::thread::scope(|scope| {
+            let transit_handle = scope.spawn(move || {
+                let url = format!(
+                    "https://dapi.kakao.com/v2/routing/publictraffic?start_x={ox}&start_y={oy}&end_x={dx}&end_y={dy}"
+                );
+                route_result(
+                    backend
+                        .get_route_text(&url, true)
+                        .and_then(|s| parse_publictraffic_detail(&s)),
+                )
+            });
+            let car_result = route_result(
+                backend
+                    .fetch_car(ox, oy, dx, dy)
+                    .and_then(|s| parse_car_detail(&s)),
+            );
+            let transit_result = transit_handle
+                .join()
+                .unwrap_or((None, Some(TRANSIT_REASON_UPSTREAM_ERROR)));
+            (transit_result, car_result)
+        });
+        response.transit = transit;
+        response.transit_reason = transit_reason;
+        response.car = car;
+        response.car_reason = car_reason;
     } else {
         response.transit_reason = Some(TRANSIT_REASON_KEY_MISSING);
+        (response.car, response.car_reason) = route_result(
+            backend
+                .fetch_car(ox, oy, dx, dy)
+                .and_then(|s| parse_car_detail(&s)),
+        );
     }
-    let body = backend.fetch_car(pt.x, pt.y, dx, dy);
-    (response.car, response.car_reason) = route_result(
-        body.and_then(|s| parse_car_detail(&s).map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)),
-    );
     Ok(response)
 }
 
@@ -622,5 +660,38 @@ mod tests {
                 .minutes,
             10.0
         );
+
+        for err_car in [
+            r#"{"code":-1,"msg":"bad key"}"#,
+            r#"{"routes":"invalid"}"#,
+            "not-json",
+        ] {
+            assert_eq!(
+                parse_car_detail(err_car).err(),
+                Some(TRANSIT_REASON_UPSTREAM_ERROR),
+                "{err_car}"
+            );
+        }
+        assert!(parse_car_detail(r#"{"routes":[]}"#).unwrap().is_none());
+
+        let empty_ids = crate::parse_query("address=x&code=&sigungu=&instAddress=서울 강남구");
+        let parsed_req = parse_request(&empty_ids).unwrap();
+        assert_eq!(parsed_req.dest.code, None);
+        assert_eq!(parsed_req.sigungu, None);
+        assert_eq!(parsed_req.dest.address, "서울 강남구");
+
+        let ws_ids = crate::parse_query("address=x&code=%20&sigungu=%20&instAddress=A");
+        assert!(parse_request(&ws_ids).is_ok());
+
+        for plus_query in [
+            "address=x&sigungu=%2B11680&code=30000556",
+            "address=x&sigungu=11680&code=%2B30000556",
+        ] {
+            let p = crate::parse_query(plus_query);
+            assert!(
+                matches!(parse_request(&p), Err(SearchError::BadRequest(_))),
+                "{plus_query}"
+            );
+        }
     }
 }

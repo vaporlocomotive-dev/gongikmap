@@ -177,7 +177,21 @@ fn openings(backend: &Backend, district: u32) -> Result<Openings> {
         .map_err(|_| SearchError::Upstream("2027 티오 목록 조회 실패".into()))?;
     let district_name = data
         .iter()
-        .find_map(|r| r.sigungu.as_ref().map(|s| s.name.clone()))
+        .find_map(|r| {
+            r.sigungu
+                .as_ref()
+                .map(|s| s.name.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            backend
+                .fetch_sigungus()
+                .ok()
+                .and_then(|res| res.items.into_iter().find(|s| s.code == district))
+                .map(|s| s.name)
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_else(|| district.to_string());
     Ok(Openings {
         district_name,
@@ -222,16 +236,31 @@ fn geocode_addresses<'a>(
         .map(clean_geocode_address)
         .filter(|s| !s.is_empty())
         .collect();
-    parallel_map(unique.into_iter().collect(), |address| {
-        backend
-            .geocode(address)
-            .ok()
-            .flatten()
-            .map(|pt| (address.to_owned(), pt))
-    })
-    .into_iter()
-    .flatten()
-    .collect()
+    let mut coords = HashMap::new();
+    let mut missing = Vec::new();
+    for address in unique {
+        if let Some(cached) = backend.cached_geocode(address) {
+            if let Some(pt) = cached {
+                coords.insert(address.to_owned(), pt);
+            }
+        } else {
+            missing.push(address);
+        }
+    }
+    if !missing.is_empty() {
+        coords.extend(
+            parallel_map(missing, |address| {
+                backend
+                    .geocode(address)
+                    .ok()
+                    .flatten()
+                    .map(|pt| (address.to_owned(), pt))
+            })
+            .into_iter()
+            .flatten(),
+        );
+    }
+    coords
 }
 
 fn routes_for_coords(
@@ -327,6 +356,8 @@ struct YearEvidence {
     year: u32,
     round: u32,
     slot_count: u32,
+    #[serde(skip)]
+    positive_vacancy_slots: u32,
     total_vacancy: u64,
     total_first_choice: u64,
     total_second_choice: u64,
@@ -363,6 +394,7 @@ fn evidence(records: &[Record], query: &Query) -> Vec<YearEvidence> {
             .map(u64::from)
             .sum();
         e.slot_count += 1;
+        e.positive_vacancy_slots += u32::from(r.vacancy > 0);
         e.total_vacancy = e.total_vacancy.saturating_add(u64::from(r.vacancy));
         e.total_first_choice += u64::from(r.first_choice_applicants);
         e.total_second_choice += u64::from(r.second_choice_applicants);
@@ -429,7 +461,10 @@ impl PortfolioCandidate {
                 .iter()
                 .map(|e| u64::from(e.cleared_higher_stack_slots))
                 .sum(),
-            years.iter().map(|e| u64::from(e.slot_count)).sum(),
+            years
+                .iter()
+                .map(|e| u64::from(e.positive_vacancy_slots))
+                .sum(),
         )
         .unwrap_or(-1.0);
         let unfilled_years: Vec<_> = years
@@ -442,6 +477,9 @@ impl PortfolioCandidate {
             0 => reasons.push("동일 회차 과거 이력 없음"),
             1 => reasons.push("관측 연도 1년 이하"),
             _ => (),
+        }
+        if !years.is_empty() && seats == 0 {
+            reasons.push("과거 관측 공석 0명");
         }
         if years.iter().any(|e| e.jeon_gong_applicants > 0) {
             reasons.push("전공자 지원 포함 (기관별 우선순위 미공개)");
@@ -614,7 +652,7 @@ fn pairs(first: &[&PortfolioCandidate], second: &[&PortfolioCandidate]) -> Vec<P
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Portfolio {
-    origin: Option<GeocodedPoint>,
+    origin_address: Option<String>,
     failed_history_queries: Vec<(u32, u32)>,
     first_choice_candidates: Vec<PortfolioCandidate>,
     second_choice_candidates: Vec<PortfolioCandidate>,
@@ -747,6 +785,55 @@ fn apply_commute_routes(
     }
 }
 
+fn select_top_candidates(
+    candidates: &[PortfolioCandidate],
+    coords: &HashMap<String, GeocodedPoint>,
+    resolved: &HashMap<String, Commute>,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut eligible = Vec::new();
+    let mut unrouted = Vec::new();
+    for (i, c) in candidates.iter().enumerate() {
+        let clean = clean_geocode_address(&c.inst.address);
+        if clean.is_empty() || !coords.contains_key(clean) || resolved.contains_key(clean) {
+            eligible.push(i);
+        } else {
+            unrouted.push(i);
+        }
+    }
+    let pick = |cmp: fn(&PortfolioCandidate, &PortfolioCandidate) -> Ordering| {
+        let mut picked = eligible.clone();
+        picked.sort_by(|&a, &b| cmp(&candidates[a], &candidates[b]));
+        if picked.len() >= 15 {
+            picked.truncate(15);
+            return picked;
+        }
+        let mut rest = unrouted.clone();
+        rest.sort_by(|&a, &b| cmp(&candidates[a], &candidates[b]));
+        let need = 15 - picked.len();
+        picked.extend(rest.into_iter().take(need));
+        picked
+    };
+    (pick(first_order), pick(second_order))
+}
+
+fn push_missing_route_reason(c: &mut PortfolioCandidate) {
+    if c.inst.commute.car.is_some() && c.inst.commute.transit.is_some() {
+        return;
+    }
+    if c.inst.commute.car.is_some()
+        && c.inst.commute.transit_reason.as_deref()
+            == Some(crate::service::TRANSIT_REASON_KEY_MISSING)
+    {
+        c.insufficient_evidence_reasons
+            .push("대중교통 키 미설정 (자동차 경로만 확인)");
+    } else if c.inst.commute.transit.is_some() && c.inst.commute.car.is_none() {
+        c.insufficient_evidence_reasons
+            .push("자동차 경로 미확인 (대중교통만 확인)");
+    } else {
+        c.insufficient_evidence_reasons.push("통근 경로 미확인");
+    }
+}
+
 pub(crate) fn portfolio(backend: &Backend, p: &Params) -> Result<Portfolio> {
     let q = Query::parse(p)?;
     let origin_address = crate::service::optional_address(p, "address")?;
@@ -794,12 +881,7 @@ pub(crate) fn portfolio(backend: &Backend, p: &Params) -> Result<Portfolio> {
             }
         }
         let mut first_order_idx: Vec<_> = (0..candidates.len()).collect();
-        first_order_idx.sort_by(|&a, &b| {
-            candidates[b]
-                .month_matched
-                .cmp(&candidates[a].month_matched)
-                .then_with(|| first_order(&candidates[a], &candidates[b]))
-        });
+        first_order_idx.sort_by(|&a, &b| first_order(&candidates[a], &candidates[b]));
         let mut second_order_idx: Vec<_> = (0..candidates.len()).collect();
         second_order_idx.sort_by(|&a, &b| second_order(&candidates[a], &candidates[b]));
         let mut initial_addrs = Vec::new();
@@ -858,21 +940,10 @@ pub(crate) fn portfolio(backend: &Backend, p: &Params) -> Result<Portfolio> {
         if !extra_addrs.is_empty() {
             resolved.extend(routes_for_coords(backend, o, &coords, &extra_addrs));
             apply_commute_routes(&mut candidates, &resolved, q.max_minutes);
-            first.sort_by(|&a, &b| first_order(&candidates[a], &candidates[b]));
-            second.sort_by(|&a, &b| second_order(&candidates[a], &candidates[b]));
+            (first, second) = select_top_candidates(&candidates, &coords, &resolved);
         }
         for c in &mut candidates {
-            if c.inst.commute.car.is_none() || c.inst.commute.transit.is_none() {
-                if c.inst.commute.car.is_some()
-                    && c.inst.commute.transit_reason.as_deref()
-                        == Some(crate::service::TRANSIT_REASON_KEY_MISSING)
-                {
-                    c.insufficient_evidence_reasons
-                        .push("대중교통 키 미설정 (자동차 경로만 확인)");
-                } else {
-                    c.insufficient_evidence_reasons.push("통근 경로 미확인");
-                }
-            }
+            push_missing_route_reason(c);
         }
     }
     let mut seen = HashSet::new();
@@ -899,7 +970,7 @@ pub(crate) fn portfolio(backend: &Backend, p: &Params) -> Result<Portfolio> {
     let first = selected(&first);
     let second = selected(&second);
     Ok(Portfolio {
-        origin,
+        origin_address: origin.map(|o| o.address),
         failed_history_queries: failed,
         recommended_pairs: pairs(&first, &second),
         first_choice_candidates: first.into_iter().cloned().collect(),
@@ -981,16 +1052,7 @@ pub(crate) fn compare(backend: &Backend, p: &Params) -> Result<Comparison> {
                 directory.entry(code).or_insert(inst);
             }
         }
-        let mut district_name = area.district_name;
-        if district_name == d.to_string() {
-            if let Some(s) = backend
-                .fetch_sigungus()
-                .ok()
-                .and_then(|res| res.items.into_iter().find(|s| s.code == d))
-            {
-                district_name = s.name;
-            }
-        }
+        let district_name = area.district_name;
         Ok(directory
             .into_iter()
             .map(|(code, i)| {
@@ -1239,6 +1301,7 @@ mod tests {
             c.insufficient_evidence_reasons,
             [
                 "관측 연도 1년 이하",
+                "과거 관측 공석 0명",
                 "전공자 지원 포함 (기관별 우선순위 미공개)",
                 "2027 희망 월 공석 불일치"
             ]
@@ -1495,5 +1558,226 @@ mod tests {
             Query::parse(&blank_sigungus),
             Err(SearchError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn select_top_candidates_prevents_unrouted_jump_and_promotes_shared_address() {
+        let pt = |i: usize| GeocodedPoint {
+            x: 127.0 + i as f64 * 0.001,
+            y: 37.5,
+            address: format!("addr-{i}"),
+        };
+        let within_commute = Commute {
+            distance_m: Some(1000),
+            transit: Some(TransitRoute {
+                minutes: 25.0,
+                fare: 1500,
+                transfers: 0,
+                mode: "SUBWAY".into(),
+            }),
+            ..Default::default()
+        };
+        let over_commute = Commute {
+            distance_m: Some(2000),
+            transit: Some(TransitRoute {
+                minutes: 60.0,
+                fare: 1500,
+                transfers: 1,
+                mode: "BUS".into(),
+            }),
+            ..Default::default()
+        };
+
+        // Case 1: 15 routed candidates (14 within limit + 1 over limit) + 3 unrouted None candidates.
+        // Unrouted None candidates must NOT jump ahead of the routed Some(false) candidate.
+        let mut candidates = Vec::new();
+        let mut coords = HashMap::new();
+        let mut resolved = HashMap::new();
+        for i in 1..=15usize {
+            let addr = format!("addr-{i}");
+            let mut c = candidate(i as u64, &[], &addr);
+            coords.insert(addr.clone(), pt(i));
+            let route = if i <= 14 {
+                within_commute.clone()
+            } else {
+                over_commute.clone()
+            };
+            resolved.insert(addr, route);
+            c.inst.commute.distance_m = Some(i as i64 * 100);
+            candidates.push(c);
+        }
+        for i in 16..=18usize {
+            let addr = format!("addr-{i}");
+            let mut c = candidate(i as u64, &[], &addr);
+            coords.insert(addr, pt(i));
+            c.inst.commute.distance_m = Some(50);
+            candidates.push(c);
+        }
+        apply_commute_routes(&mut candidates, &resolved, Some(45));
+        let (first, _) = select_top_candidates(&candidates, &coords, &resolved);
+        let first_codes: Vec<u64> = first
+            .iter()
+            .map(|&i| candidates[i].inst.institution_code)
+            .collect();
+        assert_eq!(first_codes.len(), 15);
+        assert!(first_codes.contains(&15));
+        assert!(!first_codes.contains(&16));
+
+        // Case 2: candidate #19 shares the same cleaned address as a newly resolved Some(true)
+        // route and must be promoted into top 15 while evicting the Some(false) candidate #15.
+        let mut shared = candidate(19, &[], "addr-14 * 근무지 별도");
+        shared.inst.is_hq_address = false;
+        shared.inst.commute.distance_m = Some(500);
+        candidates.push(shared);
+        apply_commute_routes(&mut candidates, &resolved, Some(45));
+        let (first_promoted, _) = select_top_candidates(&candidates, &coords, &resolved);
+        let promoted_codes: Vec<u64> = first_promoted
+            .iter()
+            .map(|&i| candidates[i].inst.institution_code)
+            .collect();
+        assert_eq!(promoted_codes.len(), 15);
+        assert!(promoted_codes.contains(&19));
+        assert!(!promoted_codes.contains(&15));
+    }
+
+    #[test]
+    fn portfolio_json_omits_origin_coordinates_and_includes_origin_address() {
+        let p = Portfolio {
+            origin_address: Some("서울 강남구 테헤란로 1".into()),
+            failed_history_queries: Vec::new(),
+            first_choice_candidates: Vec::new(),
+            second_choice_candidates: Vec::new(),
+            recommended_pairs: Vec::new(),
+        };
+        let value = serde_json::to_value(&p).unwrap();
+        assert_eq!(value["originAddress"], "서울 강남구 테헤란로 1");
+        assert!(value.get("origin").is_none());
+        assert!(value.get("x").is_none());
+        assert!(value.get("y").is_none());
+    }
+
+    #[test]
+    fn zero_vacancy_two_year_history_explains_gap_and_cleared_ratio_ignores_zero_vacancy_rows() {
+        let q = Query::parse(&crate::parse_query("sigungu=1&myStack=1&months=3")).unwrap();
+        let make = |records: &[Record]| {
+            PortfolioCandidate::new(
+                Institution::new(
+                    RawInstitution {
+                        institution_code: 100,
+                        address: Some("서울 강남구 테헤란로 1".into()),
+                        ..Default::default()
+                    },
+                    1,
+                    "강남구",
+                    vec![MobSlot2027 {
+                        start_date: "2027-03-01".into(),
+                        vacancy: 2,
+                        budae: None,
+                    }],
+                ),
+                2,
+                records,
+                &q,
+            )
+        };
+
+        let zero_two_years = make(&[
+            Record {
+                year: 2025,
+                round: 1,
+                vacancy: 0,
+                ..Default::default()
+            },
+            Record {
+                year: 2024,
+                round: 1,
+                vacancy: 0,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(zero_two_years.suitability, "근거 부족 참고");
+        assert!(zero_two_years
+            .insufficient_evidence_reasons
+            .contains(&"과거 관측 공석 0명"));
+        assert_eq!(zero_two_years.cleared_ratio, -1.0);
+
+        let mixed = make(&[
+            Record {
+                year: 2025,
+                round: 1,
+                vacancy: 2,
+                first_choice_applicants: 2,
+                first0: 2,
+                ..Default::default()
+            },
+            Record {
+                year: 2025,
+                round: 1,
+                vacancy: 0,
+                ..Default::default()
+            },
+            Record {
+                year: 2024,
+                round: 1,
+                vacancy: 2,
+                first_choice_applicants: 1,
+                first0: 1,
+                ..Default::default()
+            },
+            Record {
+                year: 2024,
+                round: 1,
+                vacancy: 0,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(mixed.cleared_ratio, 1.0);
+        assert_eq!(mixed.suitability, "안정권 참고");
+    }
+
+    #[test]
+    fn push_missing_route_reason_distinguishes_car_only_missing() {
+        let mut car_only_missing = candidate(1, &[], "서울 강남구 1");
+        car_only_missing.inst.commute.transit = Some(TransitRoute {
+            minutes: 20.0,
+            fare: 1500,
+            transfers: 0,
+            mode: "SUBWAY".into(),
+        });
+        car_only_missing.inst.commute.car = None;
+        push_missing_route_reason(&mut car_only_missing);
+        assert!(car_only_missing
+            .insufficient_evidence_reasons
+            .contains(&"자동차 경로 미확인 (대중교통만 확인)"));
+        assert!(!car_only_missing
+            .insufficient_evidence_reasons
+            .contains(&"통근 경로 미확인"));
+
+        let mut key_missing = candidate(2, &[], "서울 강남구 2");
+        key_missing.inst.commute.car = Some(CarRoute {
+            minutes: 15.0,
+            km: 5.0,
+        });
+        key_missing.inst.commute.transit_reason =
+            Some(crate::service::TRANSIT_REASON_KEY_MISSING.into());
+        push_missing_route_reason(&mut key_missing);
+        assert!(key_missing
+            .insufficient_evidence_reasons
+            .contains(&"대중교통 키 미설정 (자동차 경로만 확인)"));
+
+        let mut both_present = candidate(3, &[], "서울 강남구 3");
+        both_present.inst.commute.car = Some(CarRoute {
+            minutes: 15.0,
+            km: 5.0,
+        });
+        both_present.inst.commute.transit = Some(TransitRoute {
+            minutes: 20.0,
+            fare: 1500,
+            transfers: 0,
+            mode: "SUBWAY".into(),
+        });
+        let before = both_present.insufficient_evidence_reasons.len();
+        push_missing_route_reason(&mut both_present);
+        assert_eq!(both_present.insufficient_evidence_reasons.len(), before);
     }
 }

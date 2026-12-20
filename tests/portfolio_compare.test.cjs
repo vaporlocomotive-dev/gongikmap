@@ -51,3 +51,57 @@ test("sharedTargets separates >20 limit from format errors and deduplicates", ()
   assert.equal(deduped.reason, null);
   assert.deepEqual(deduped.targets.map(t => t.institutionCode), [42, 43]);
 });
+
+test("csvCell neutralizes Unicode whitespace formulas and preserves numeric values", () => {
+  assert.equal(csvCell("\u00A0=1"), "'\u00A0=1");
+  assert.equal(csvCell("\uFEFF=1"), "'\uFEFF=1");
+  assert.equal(csvCell("\u3000+1"), "'\u3000+1");
+  assert.equal(csvCell("\n=1"), "\"'\n=1\"");
+  assert.equal(csvCell(0), "0");
+  assert.equal(csvCell(-1), "-1");
+});
+
+test("sanitizeBookmarks enforces bounds, types, max 20 items, and own properties", () => {
+  const many = Array.from({length: 25}, (_, i) => ({
+    institutionCode: i + 1,
+    sigunguCode: 11680,
+    name: `기관 ${i + 1}`,
+    type: "국가기관",
+  }));
+  assert.equal(sanitizeBookmarks(many).length, 20);
+
+  const protoItem = Object.create({
+    institutionCode: 99,
+    sigunguCode: 11680,
+    name: "상속기관",
+    type: "국가기관",
+  });
+  const partialInherited = Object.assign(Object.create({type: "polluted"}), {
+    institutionCode: 100,
+    sigunguCode: 11680,
+    name: "부분상속",
+  });
+  const invalidEntries = [
+    {institutionCode: 1, sigunguCode: 4294967296, name: "overflow", type: "t"},
+    {institutionCode: 0, sigunguCode: 11680, name: "zero-inst", type: "t"},
+    {institutionCode: -5, sigunguCode: 11680, name: "neg-inst", type: "t"},
+    {institutionCode: 2, sigunguCode: 0, name: "zero-sigungu", type: "t"},
+    {institutionCode: 3, sigunguCode: -1, name: "neg-sigungu", type: "t"},
+    {institutionCode: NaN, sigunguCode: 11680, name: "nan", type: "t"},
+    {institutionCode: 1.5, sigunguCode: 11680, name: "float", type: "t"},
+    {institutionCode: 4, sigunguCode: 11680.5, name: "float-sg", type: "t"},
+    {institutionCode: 5, sigunguCode: 11680, name: 123, type: "t"},
+    {institutionCode: 6, sigunguCode: 11680, name: "ok", type: null},
+    protoItem,
+    partialInherited,
+  ];
+  assert.deepEqual(sanitizeBookmarks(invalidEntries), []);
+});
+
+test("sharedTargets handles u32 overflow, zero codes, empty string, and trailing comma", () => {
+  assert.deepEqual(sharedTargets(""), {targets: [], reason: null});
+  assert.deepEqual(sharedTargets("4294967296:42"), {targets: [], reason: "format"});
+  assert.deepEqual(sharedTargets("0:42"), {targets: [], reason: "format"});
+  assert.deepEqual(sharedTargets("11680:0"), {targets: [], reason: "format"});
+  assert.deepEqual(sharedTargets("11680:42,"), {targets: [], reason: "format"});
+});
