@@ -344,6 +344,9 @@ pub(crate) fn handle_request_with_policy(
     {
         return build_json_response(403, &json!({ "error": "Forbidden" }));
     }
+    if has_sensitive_query_key(query_str) {
+        return build_json_response(400, &json!({ "error": SENSITIVE_QUERY_ERROR }));
+    }
     if !is_method_allowed(request.method(), path) {
         let mut resp = build_json_response(405, &json!({"error":"Method not allowed"}));
         add_header(&mut resp, "Allow", allowed_methods_header(path));
@@ -1311,6 +1314,21 @@ mod tests {
                     "localhost:8770",
                     None,
                     br#"{"sigungu":"11680"}"#
+                ),
+                &backend,
+                8770
+            )
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // PII query strings are rejected with 400 before method validation on POST-only paths.
+        assert_eq!(
+            handle_request(
+                request(
+                    "/api/search?address=%EC%84%9C%EC%9A%B8",
+                    "localhost:8770",
+                    None,
+                    b""
                 ),
                 &backend,
                 8770

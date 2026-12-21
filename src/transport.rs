@@ -219,6 +219,12 @@ async fn dispatch(
     {
         return Ok(error(StatusCode::FORBIDDEN));
     }
+    if crate::has_sensitive_query_key(query_str) {
+        return Ok(error_with_message(
+            StatusCode::BAD_REQUEST,
+            crate::SENSITIVE_QUERY_ERROR,
+        ));
+    }
     if !crate::is_method_allowed(request.method(), path) {
         let mut resp = error(StatusCode::METHOD_NOT_ALLOWED);
         resp.headers_mut().insert(
@@ -229,12 +235,6 @@ async fn dispatch(
     }
     if *request.method() == Method::GET && declared_content_length > 0 {
         return Ok(error(StatusCode::BAD_REQUEST));
-    }
-    if crate::has_sensitive_query_key(query_str) {
-        return Ok(error_with_message(
-            StatusCode::BAD_REQUEST,
-            crate::SENSITIVE_QUERY_ERROR,
-        ));
     }
     if *request.method() == Method::POST {
         if let Err((status, msg)) = crate::validate_json_content_type(&headers) {
@@ -639,6 +639,12 @@ mod tests {
             ),
             (
                 format!(
+                    "GET /api/search?address=secret HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                ),
+                "HTTP/1.1 400",
+            ),
+            (
+                format!(
                     "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 50\r\n\r\n{{"
                 ),
                 "HTTP/1.1 415",
@@ -710,7 +716,9 @@ mod tests {
 
         // 1b) Trickle slow-read client (reads 1 byte faster than write_timeout) must NOT
         //     reset the total response write deadline.
-        let (mut trickle_client, trickle_server_io) = tokio::io::duplex(64);
+        // Capacity 1 keeps the post-timeout client backlog tiny so draining it after the
+        // server stops cannot race the outer timeout on coarse Windows timer ticks.
+        let (mut trickle_client, trickle_server_io) = tokio::io::duplex(1);
         let trickle_server = tokio::spawn(serve_io(
             trickle_server_io,
             backend.clone(),
