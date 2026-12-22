@@ -86,6 +86,15 @@ test("safeHttpUrl and kakaoMapSearchUrl enforce strict http(s) URLs and neutrali
   assert.equal(new URL(xssLink).protocol, "https:");
   assert.equal(new URL(xssLink).hostname, "map.kakao.com");
   assert.equal(kakaoMapSearchUrl(" *근무지 별도", ""), null);
+
+  // Well-formed truncation must not split surrogate pairs or leave lone surrogates for encodeURIComponent.
+  const boundaryEmojiLink = kakaoMapSearchUrl("a".repeat(255) + "😀", "");
+  assert.equal(new URL(boundaryEmojiLink).hostname, "map.kakao.com");
+  assert.equal(decodeURIComponent(new URL(boundaryEmojiLink).pathname.split("/").pop()), "a".repeat(255));
+  const loneSurrogateLink = kakaoMapSearchUrl("강남\uD800구청", "");
+  assert.ok(loneSurrogateLink);
+  assert.equal(new URL(loneSurrogateLink).hostname, "map.kakao.com");
+  assert.ok(!/\uD800/.test(decodeURIComponent(new URL(loneSurrogateLink).pathname)));
 });
 
 test("requestJson rejects cross-origin, protocol-relative, and control-character API paths", async () => {
