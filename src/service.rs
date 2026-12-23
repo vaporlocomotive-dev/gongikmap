@@ -505,9 +505,19 @@ fn validate_iso_date(raw: &str) -> Result<(), SearchError> {
             "startDate는 YYYY-MM-DD 형식이어야 합니다.".into(),
         ));
     }
+    let year: u32 = raw[0..4].parse().unwrap_or(0);
     let month: u32 = raw[5..7].parse().unwrap_or(0);
     let day: u32 = raw[8..10].parse().unwrap_or(0);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => {
+            29
+        }
+        2 => 28,
+        _ => 0,
+    };
+    if year == 0 || day == 0 || day > max_day {
         return Err(SearchError::BadRequest(
             "startDate는 유효한 날짜여야 합니다.".into(),
         ));
@@ -2917,6 +2927,31 @@ mod tests {
         let (route2, reason2) = parse_publictraffic_response(empty_ok).expect("valid json");
         assert!(route2.is_none());
         assert_eq!(reason2.as_deref(), Some(TRANSIT_REASON_NO_ROUTE));
+    }
+
+    #[test]
+    fn start_date_validation_rejects_impossible_calendar_dates() {
+        for bad_date in [
+            "2027-02-29",
+            "2027-02-30",
+            "2027-04-31",
+            "2024-02-30",
+            "2100-02-29",
+            "0000-01-01",
+        ] {
+            assert!(
+                matches!(
+                    SearchOpts::parse(&HashMap::from([("startDate".into(), bad_date.into())])),
+                    Err(SearchError::BadRequest(_))
+                ),
+                "expected impossible date to be rejected: {bad_date}"
+            );
+        }
+        for good_date in ["2027-02-28", "2024-02-29", "2000-02-29", "2027-12-31"] {
+            assert!(
+                SearchOpts::parse(&HashMap::from([("startDate".into(), good_date.into())])).is_ok()
+            );
+        }
     }
 
     #[test]
