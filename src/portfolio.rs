@@ -394,7 +394,7 @@ struct YearEvidence {
 }
 
 fn ratio(count: u64, seats: u64) -> Option<f64> {
-    (seats > 0).then(|| count as f64 / seats as f64)
+    (seats > 0).then_some(count as f64 / seats as f64)
 }
 
 fn evidence(records: &[Record], query: &Query) -> Vec<YearEvidence> {
