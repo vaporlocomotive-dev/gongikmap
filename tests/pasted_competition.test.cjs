@@ -274,6 +274,16 @@ test("blocks paste-mode ReDoS payloads, enforces UTF-8 512KB cap, and rejects ov
 
   // Multi-byte UTF-8 > 512 KiB rejected even when UTF-16 length < 512 * 1024
   assert.throws(() => parsePastedCompetition("가".repeat(180000)), /512KB/);
+
+  // Fallback byte counter without TextEncoder must still count lone surrogates as 3-byte replacements.
+  const fallbackPayload = "복무기관명\t소집일자\t공석\t1지망\n" + "\uD800가".repeat(90000);
+  const savedTextEncoder = global.TextEncoder;
+  try {
+    global.TextEncoder = undefined;
+    assert.throws(() => parsePastedCompetition(fallbackPayload), /512KB/);
+  } finally {
+    global.TextEncoder = savedTextEncoder;
+  }
 });
 
 test("handles CSV mid-field quotes, UTF-8 BOM, zero vacancy, invalid dates, and bare 3/2/1/0 headers", () => {

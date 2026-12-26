@@ -138,9 +138,31 @@
     }
   }
 
+  function truncateWellFormed(raw, maxCodeUnits) {
+    let out = "";
+    for (let i = 0; i < raw.length && out.length < maxCodeUnits; i++) {
+      const code = raw.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = raw.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          if (out.length + 2 > maxCodeUnits) break;
+          out += raw[i] + raw[i + 1];
+          i++;
+        } else {
+          out += "\uFFFD";
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        out += "\uFFFD";
+      } else {
+        out += raw[i];
+      }
+    }
+    return out;
+  }
+
   function kakaoMapSearchUrl(address, name) {
     const cleanAddr = String(address ?? "").split("*")[0].trim();
-    const query = (cleanAddr || String(name ?? "").trim()).slice(0, 256);
+    const query = truncateWellFormed(cleanAddr || String(name ?? "").trim(), 256);
     if (!query) return null;
     return safeHttpUrl("https://map.kakao.com/link/search/" + encodeURIComponent(query), ["map.kakao.com"]);
   }
